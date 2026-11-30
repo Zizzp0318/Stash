@@ -65,6 +65,19 @@ contextBridge.exposeInMainWorld('stash', {
     ) => ipcRenderer.invoke('folder:set-meta', { id, patch })
   },
   import: {
+    /**
+     * ⚠️ **返回只表示「已受理」，不代表导入完成。**
+     *
+     * 两个 invoke（`files` / `folder`）都立刻返回 `{ importId }`（实测 1000 个文件约 60ms、
+     * 20000 个约 99ms），真正的导入在主进程的串行队列里继续跑。改前它们是把整批同步跑完
+     * 才返回的（1000 个文件 4041ms）——**那正是「点导入、软件卡死几十秒」的成因，别改回去**。
+     *
+     * 所以：
+     * - 进度看 `onProgress`，**完成（含失败汇总）一律以 `onDone` / `import:done` 为准**；
+     * - **不要** `await` 之后直接读库 / 读磁盘做判断（改前这么写是成立的，现在不成立）；
+     * - 并发发起的多次导入会被主进程**串行排队**执行，互不交错（不是并行），
+     *   后一次的 `import:progress` 一定在前一次的 `import:done` 之后才出现。
+     */
     files: (args: { paths: string[]; folderId?: number | null; mode?: 'copy' | 'move' }) =>
       ipcRenderer.invoke('import:files', args),
     /**

@@ -3,6 +3,42 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      内容安全策略（CSP）—— 当前渲染层的网络面：零远程内容。
+
+      这条策略的实际作用**不是**「允许什么」，而是「禁止一切远程脚本 / 样式 / 帧 / 外连」：
+      default-src 'self' 把没单独列出的所有资源类型钉死在本地来源，
+      object-src / base-uri / form-action / frame-src 全部 'none'，堵掉插件、
+      <base> 劫持、表单外发与 iframe 嵌入这几条经典的注入变现路径。
+
+      ⚠️ 为什么这里是 'unsafe-inline'（而不是更严的 nonce / hash）：
+        1. `index.html` 里有两段**内联 <script>** —— 上面那段首帧主题（读 `stash.themeHint`
+           决定 data-theme，必须跑在 CSS 之前，写不成外部文件）和 body 末尾那段「骨架已上屏」的
+           `page-title-updated` 通知（主进程靠它决定 show 窗口的时机）；
+        2. `<head>` 里还有一整块**内联 <style>** —— 首屏骨架（logo + 进度条）。它存在的意义
+           就是「main.css 还没加载时屏幕上已经有东西」，改成外链就回到白屏了；
+        3. Vue 3 运行时（含 SFC 的 scoped style、开发期 HMR）通过 document.createElement('style')
+           注入样式，同样属于 inline style，没有 nonce 可用。
+      也就是说：这几条 'unsafe-inline' 是**首帧体验**的硬约束，不是偷懒。真正的收益来自
+      下面那些 'none' 与 default-src ——「不许远程」这一条已经成立。
+      下一步（把 unsafe-inline 也去掉）需要先把首帧主题脚本挪进 preload、把骨架样式
+      改成构建期抽出的独立 css 文件，属于独立议题，不在本次加固范围内。
+
+      ⚠️ 维护约定：**以后要新增任何外链资源（CDN 字体 / 远程接口 / 埋点 / iframe），
+      必须同步改这一行 CSP**，否则会被浏览器直接拒掉（现象是控制台一片 "Refused to ..."）。
+      改之前先问一句「这个远程来源真的是必须的吗」。
+
+      img-src / media-src 里的 `stash:` 是本应用的自定义协议（缩略图与原始媒体，见
+      electron/main.ts 的 protocol.registerSchemesAsPrivileged，那里已声明 bypassCSP，
+      这里再写一遍是显式表达意图，不依赖那个特权的隐式放行）。
+      data: / blob: 用于内联占位图、canvas 导出与音频封面。
+      connect-src 里的 ws: 与 http://localhost:* 只为开发期 Vite HMR 的 websocket 往返保留
+      （生产构建不会连它）。
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: stash:; media-src 'self' blob: stash:; font-src 'self' data:; connect-src 'self' ws: http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+    />
     <title>Stash · 素材库</title>
     <script>
       // 首帧主题：与 src/utils/theme.ts 的 readThemeHint 同键同口径。

@@ -18,23 +18,21 @@ import { setThumbsBytesNotifier } from './services/usage'
 import * as genmetaSvc from './services/genmeta'
 import * as compressSvc from './services/compress'
 import * as updateSvc from './services/update'
-import { runSmoke } from './services/smoke'
-import { runSmokeM2 } from './services/smoke2'
-import { runSmokeM3 } from './services/smoke3'
-import { runSmokeM4 } from './services/smoke4'
-import { runSmokeFolder } from './services/smoke-folder'
-import { runSmokeSearch } from './services/smoke-search'
-import { runSmokeTag } from './services/smoke-tag'
-import { runSmokeEdit } from './services/smoke-edit'
-import { runSmokePreview } from './services/smoke-preview'
-import { runSmokeSettings } from './services/smoke-settings'
-import { runSmokeMeta } from './services/smoke-meta'
-import { runSmokeCompress } from './services/smoke-compress'
-import { runSmokeWelcome } from './services/smoke-welcome'
-import { runSmokeWatch } from './services/smoke-watch'
-import { runSmokeVScroll } from './services/smoke-vscroll'
-import { runSmokeUsage } from './services/smoke-usage'
-import { runSmokeBoot } from './services/smoke-boot'
+/*
+ * ⚠️ 17 套冒烟模块**一律走 `import()` 动态加载**，不许再写成顶层静态 import。
+ *
+ * 为什么（P2 加固，2026-11）：静态 import 会把 17 个测试模块**全部**打进
+ * `out/main/main.js` —— 那个文件曾到 900KB+，而产品主进程代码只有约 1.1 万行，
+ * 测试代码是产品的 1.7 倍。三层后果：
+ *   ① 每次冷启动都要解析这 900KB（用户双击图标到出窗口的等待里，有一部分就花在这）；
+ *   ② 打包版 `app.asar` 里能 grep 到全部断言与测试钩子（发行物里躺着测试代码）；
+ *   ③ 只在 `--smoke-*` 下才用得到的模块，其顶层副作用在生产启动时也会执行。
+ *
+ * 改成动态 import 后 Rollup 会把它们切成独立 chunk：正常启动只加载 main chunk，
+ * argv 命中对应参数时才按需加载那一个 chunk。
+ * 注意**打包版仍会把这些 chunk 收进 asar**（刻意的：发行包要能跑冒烟），
+ * 我们要的是「正常启动不解析它们」，不是「打包删掉它们」。
+ */
 import { ensureThumb, ensureBatch, retestLegacyDims, migratePlaceholderThumbs, pausePumpAsync, resumePump, invalidateGridPresence, pumpState as thumbPumpState, SIZES, type ThumbSize } from './services/thumbs'
 import { pauseMetaPumpAsync, resumeMetaPump } from './services/genmeta'
 import { registerMediaHandleGuard, registerRenameIsolationGuard } from './services/handles'
@@ -362,13 +360,14 @@ const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
 } else if (process.argv.includes('--smoke-usage')) {
-  app.whenReady().then(() => runSmokeUsage())
+  // 每个分支只 import 自己那一个模块（见文件顶部那段注释：冒烟模块不进生产启动路径）
+  app.whenReady().then(() => import('./services/smoke-usage').then((m) => m.runSmokeUsage()))
 } else if (process.argv.includes('--smoke-m1')) {
-  app.whenReady().then(() => runSmoke())
+  app.whenReady().then(() => import('./services/smoke').then((m) => m.runSmoke()))
 } else if (process.argv.includes('--smoke-m2')) {
-  app.whenReady().then(() => runSmokeM2())
+  app.whenReady().then(() => import('./services/smoke2').then((m) => m.runSmokeM2()))
 } else if (process.argv.includes('--smoke-m3')) {
-  app.whenReady().then(() => runSmokeM3())
+  app.whenReady().then(() => import('./services/smoke3').then((m) => m.runSmokeM3()))
 } else if (process.argv.includes('--smoke-forget')) {
   // 移除库冒烟：electron . --smoke-forget（**不带参数**，自己造库自己收尾）
   // 核心承诺：记录被移除，但目录 / .stash / .thumbs 一个都不少。
@@ -540,10 +539,29 @@ function bootstrap(): void {
       if (!allowed) e.preventDefault()
     })
 
-    // 临时诊断模式：--debug-lib <路径> 自动开库 + 渲染层日志透传到 stdout（只执行一次，避免 reload 循环）
+    /*
+     * 拒绝一切新窗口。
+     *
+     * 理由：markdown 正文里的外链、`target="_blank"`、`<a>` 上的修饰键点击，默认都会让
+     * Chromium 开一个全新的 BrowserWindow —— 那个窗口没有 preload、没有 contextIsolation
+     * 的约定、没有 will-navigate 拦截，等于在产品里凭空生出一个不受管的浏览器。
+     * 现有功能里没有任何一处需要 `window.open`（外链统一走 `shell:open-external`
+     * → 系统默认浏览器，白名单在主进程判），所以这里直接全拒。
+     * 副作用为零：`will-navigate` 拦的是「本窗口跳走」，这条拦的是「另开一个窗口」，两者互补。
+     */
+    w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+    /*
+     * 临时诊断模式：--debug-lib <路径> 自动开库 + 渲染层日志透传到 stdout（只执行一次，避免 reload 循环）
+     *
+     * ⚠️ 仅在**未打包**时生效。这个块会把渲染层 console 全量打到 stdout、dump 全页 DOM 与布局、
+     * 并在 cwd 写 `debug-shot.png` —— 都是排障用的，对最终用户没有任何价值，反而是
+     * 「发行版里可被 --debug-lib 打开的信息出口 + 往运行目录写文件」。
+     * 冒烟跑的也是 `electron .`（`app.isPackaged === false`），所以现有调试用法不受影响。
+     */
     const debugLibIdx = process.argv.indexOf('--debug-lib')
     let debugRan = false
-    if (debugLibIdx > 0) {
+    if (!app.isPackaged && debugLibIdx > 0) {
       const libPath = process.argv[debugLibIdx + 1]
       w.webContents.on('console-message', (_e, _lvl, message) => console.log('[renderer]', message))
       // 网络层真实错误码
@@ -1113,94 +1131,99 @@ function bootstrap(): void {
     // 第二实例：唤起已有窗口
     app.on('second-instance', showMain)
 
+    /*
+     * 窗口分支的 12 套冒烟：**`did-finish-load` 的注册时机不变**（必须早于加载完成，
+     * 否则事件已经到了、监听器还没挂上），只是把「加载模块」从启动时推迟到事件触发时。
+     * 正常启动（无 `--smoke-*`）时这些 `import()` 一次都不会执行 → 对应 chunk 不解析。
+     */
     // M4 冒烟：建临时库 → 导入 → 驱动渲染层跑完多选与批量操作 → 核对磁盘/数据库
     if (process.argv.includes('--smoke-m4')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeM4(win)
+        void import('./services/smoke4').then((m) => m.runSmokeM4(win))
       })
     }
 
     // 图像压缩冒烟：真文件替换 / 保护规则 / 长边限制 / 界面 / watcher 一致性
     if (process.argv.includes('--smoke-compress')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeCompress(win)
+        void import('./services/smoke-compress').then((m) => m.runSmokeCompress(win))
       })
     }
 
     // 生成参数冒烟：六家解析器（纯解析）+ 导入后台扫到落库 + 卡片角标与详情栏 + 设置开关
     if (process.argv.includes('--smoke-meta')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeMeta(win)
+        void import('./services/smoke-meta').then((m) => m.runSmokeMeta(win))
       })
     }
 
     // 设置面板冒烟：入口 / 逐项生效（DOM + config 落盘）/ reload 持久化 / 旧偏好迁移 / 恢复默认
     if (process.argv.includes('--smoke-settings')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeSettings(win)
+        void import('./services/smoke-settings').then((m) => m.runSmokeSettings(win))
       })
     }
 
     // 文件夹管理冒烟：多级新建 / 重命名（子树 rel_path 同步）/ 物理删除，含 UI 右键菜单
     if (process.argv.includes('--smoke-folder')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeFolder(win)
+        void import('./services/smoke-folder').then((m) => m.runSmokeFolder(win))
       })
     }
 
     // 搜索与筛选冒烟：关键词 / 标签 / 评分 / 喜欢 / 类型 / 排序 / 分页 / 组合，含 UI 驱动
     if (process.argv.includes('--smoke-search')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeSearch(win)
+        void import('./services/smoke-search').then((m) => m.runSmokeSearch(win))
       })
     }
 
     // 标签冒烟：详情页添加/摘掉标签 + 侧栏右键删除标签本体（含关联级联与筛选重置）
     if (process.argv.includes('--smoke-tag')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeTag(win)
+        void import('./services/smoke-tag').then((m) => m.runSmokeTag(win))
       })
     }
 
     // 编辑能力冒烟：重命名素材/标签 + 提示词 + 复制粘贴源文件
     if (process.argv.includes('--smoke-edit')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeEdit(win)
+        void import('./services/smoke-edit').then((m) => m.runSmokeEdit(win))
       })
     }
 
     // 预览冒烟：主进程段（策略判定 / Range 流式 / 图片与视频派生）+ 渲染层段（浮层交互）
     if (process.argv.includes('--smoke-preview')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokePreview(win)
+        void import('./services/smoke-preview').then((m) => m.runSmokePreview(win))
       })
     }
 
     // 欢迎页冒烟：未开库视图（无 TitleBar）也必须能最小化/最大化/关闭 —— 无边框窗口的唯一出口
     if (process.argv.includes('--smoke-welcome')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeWelcome(win)
+        void import('./services/smoke-welcome').then((m) => m.runSmokeWelcome(win))
       })
     }
 
     // 外部变更同步冒烟：把文件从「资源管理器」直接拷进库目录 → watcher 增量同步索引（I1 修复）
     if (process.argv.includes('--smoke-watch')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeWatch(win)
+        void import('./services/smoke-watch').then((m) => m.runSmokeWatch(win))
       })
     }
 
     // 虚拟滚动冒烟：直插 1 万行 → M1–M8（渲染节点数 / 帧率 / 首屏 / 分页 / 内存 / 视图切换 / 高度单调 / 布局不变量）
     if (process.argv.includes('--smoke-vscroll')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeVScroll(win)
+        void import('./services/smoke-vscroll').then((m) => m.runSmokeVScroll(win))
       })
     }
 
     // 开库骨架屏：要真窗口（骨架是 DOM），等首帧加载完再驱动
     if (process.argv.includes('--smoke-boot')) {
       win.webContents.once('did-finish-load', () => {
-        void runSmokeBoot(win)
+        void import('./services/smoke-boot').then((m) => m.runSmokeBoot(win))
       })
     }
 

@@ -124,6 +124,25 @@ export function openDatabase(stashFile: string): DB {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { DatabaseSync } = require('node:sqlite')
   const db = new DatabaseSync(stashFile) as DB
+  /**
+   * ⚠️ **全仓铁律：`BEGIN` 与对应的 `COMMIT` / `ROLLBACK` 之间禁止出现 `await`。**
+   *
+   * 为什么：`DatabaseSync` 是**同步** API 且只有一个连接、跑在主进程 —— 事务开着的时候把
+   * 事件循环让出去，别的 IPC handler 就会在这中间跑：轻则读到「已 INSERT、未 COMMIT」的
+   * 中间态（列表少几个条目、计数对不上），重则它自己也 `BEGIN`，撞成
+   * `cannot start a transaction within a transaction`，一批数据静默作废。
+   *
+   * 这条以前只是 `importer.ts` 的内部约定，现在是**跨模块**的：批量导入每 20 个文件就会
+   * 「先 `commitBatch()` 再 `await setImmediate()`」让位一次（见 `importer.ts` 主循环
+   * `finally` 里的说明），所以**任何** handler 只要在事务内 `await`，就能和导入撞上。
+   *
+   * ⚠️ **别把 `importer.ts` 的 `importChain` 当成这条规矩的解药**：那个串行队列只管
+   * 「导入 vs 导入」，对「导入 vs 别的 handler」完全管不到 —— 别的 handler 一样能在导入让位
+   * 的间隙里跑起来。所以这条约定是**跨模块**的，不是某个模块的内部实现细节。
+   *
+   * 正确写法：要么整段事务同步跑完（`assets.ts` 的几处 BEGIN 都是这样），要么像导入那样
+   * 「**先提交、再让位**」——顺序绝不能反。
+   */
   db.exec('PRAGMA journal_mode = WAL')
   /**
    * 这里的外键声明其实**不是必需**的：`node:sqlite` 的 `DatabaseSync` 默认

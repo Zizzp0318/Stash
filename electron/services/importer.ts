@@ -142,6 +142,69 @@ export interface ImportResult {
 let importSeq = 0
 
 /**
+ * 让位一次：把控制权还给事件循环，让 IPC / 定时器 / 渲染层消息能插进来跑一轮。
+ *
+ * 用 `setImmediate` 而不是 `setTimeout(0)`：前者在当前 poll 阶段结束后立即执行，
+ * 不会被 1ms 的定时器粒度拖慢 —— 与 `watcher.ts`、`cache.ts`、`usage.ts` 里的让位同源。
+ */
+function yieldToLoop(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve))
+}
+
+/**
+ * 让位粒度：**每处理完这么多个文件**，先提交当前批次、再让出一次事件循环。
+ *
+ * 为什么必须有这个让位（P0）：`runImport` 的主循环原本是**纯同步**的
+ * （`statSync → contentHash → uniqueName → copyFileSync → insStmt.run`，循环体内零 `await`），
+ * 它虽然包在 async IIFE 里，但那只做到「不阻塞 IPC 的**返回**」，没有把事件循环还回去。
+ * 实测 1000 张 200KB 图片：导入 2643ms，期间主进程 `sys:ping` 探针 **0 次响应**
+ * （基线 0.3ms）；而 `stash://` 协议的 handler 同样在主进程 → 缩略图、翻页、窗口按钮
+ * 全部无响应，用户感知就是「点导入，软件卡死」。2 万张小图是 72 秒。
+ *
+ * 取值 20 的依据（实测 2.6ms/文件）：
+ * - 太小（每 1~5 个）：commit 次数暴涨。WAL 下每次 COMMIT 仍有一次 write + 元数据更新，
+ *   在 2 万文件的量级上会把「多出来的 commit」累到秒级；
+ * - 太大（每 100+ 个）：单段冻结 260ms 起，已经越过人能明显感知的卡顿阈值；
+ * - 20 个 ≈ **50ms/段**，既远低于 ~100ms 的感知阈值，又只把 commit 次数抬到原来的 1/25。
+ * 与 `assets.ts` 的 `exportAssets()`（同样 20）保持同一个量级，减少"两处各有一套数字"的记忆负担。
+ */
+const YIELD_EVERY = 20
+
+/**
+ * 时间兜底：即便没攒够 `YIELD_EVERY` 个，累计同步耗时超过这个值也让位一次。
+ *
+ * 为什么计数粒度不够：`YIELD_EVERY` 是按**文件个数**算的，而单个文件的成本跟体积强相关 ——
+ * 20 个 200KB 图片是 50ms，20 个 50MB 视频可能是一两秒。`copyFileSync` 是同步系统调用，
+ * 文件越大单步越久。用 50ms 的时间闸兜住「少量大文件」这条路径（与 `watcher.ts` 的
+ * `RECONCILE_YIELD_MS = 50` 同一个标定：远小于可感知阈值，又不会把事件循环往返次数抬太多）。
+ */
+const YIELD_MS = 50
+
+/**
+ * 导入**串行队列**：同一时刻只允许一个导入在跑，后来的挂到链尾排队。
+ *
+ * 为什么必须有（这是「循环里加 `await`」的必然配套，不是可选优化）：
+ * 改前主循环是纯同步的，一次导入会把事件循环占满，第二个导入**根本插不进来**；
+ * 加了让位之后，A 可能在让位点（此时 `inTx` 已为 false）停住、B 从队列外开始跑。
+ * 两个导入交错会带来两类问题：
+ *  1. **重复行**：A 已经把某文件物理拷入、但这一批还没 COMMIT，B 的 `dupStmt` 查不到那行
+ *     （内容去重是按 `content_hash` 查库），于是 B 给同一份内容再建一行（`uniqueName` 只保证
+ *     不覆盖、会改成 `名字 (1).ext`）—— 用户看到「同一张图两个卡片」。改前不可能发生。
+ *  2. **事务泄漏会被放大**：如果某次导入的 `BEGIN…COMMIT` 之间意外逃出异常（例如 finally 里
+ *     `webContents.send` 撞上已销毁的窗口时抛错），事务会**留在打开状态**；此后任何一次
+ *     `db.exec('BEGIN')` 都会失败（`cannot start a transaction within a transaction`），
+ *     而 `inTx` 各是各的局部变量、谁也看不见谁。串行化把「同一时刻只有一个导入在动事务」
+ *     这条不变量重新钉死。
+ *
+ * 串行化对齐的是**改前的实际行为**（导入天生排队），所以这不是行为变更，而是把让位弄丢的
+ * 那条隐含保证补回来。渲染层的导入浮层本来也只认一个 `import:done`，排队不影响它收尾。
+ *
+ * ⚠️ 约束：`runImport` 必须继续**同步**返回 `{ importId }`（`main.ts` 的 IPC 依赖它），
+ * 所以 `importId` 的分配与 `requireCurrent()` 都留在同步段，只有「主体」挂到链尾。
+ */
+let importChain: Promise<void> = Promise.resolve()
+
+/**
  * 一条待导入条目。
  *
  * `relDir` = 该文件在**目标文件夹内部**应有的子目录（`/` 分隔，`''` = 直接放进目标文件夹）。
@@ -174,9 +237,14 @@ interface RunImportOptions {
   /**
    * 惰性取条目。
    *
-   * 为什么不直接传 `entries`：文件夹扫描是**同步 fs IO**，上千个子目录在主进程里同步跑完
-   * 会把窗口绘制一起卡住（IPC 处理是同步返回的）。放进下面的异步块里执行，
-   * 扫描期间事件循环仍可继续派发。单文件导入这里只是一次 `map`，语义与原来完全一致。
+   * 为什么不直接传 `entries`：文件夹扫描是**同步 fs IO**（`readdirSync` + 显式栈），上千个
+   * 子目录在主进程里同步跑完会把窗口绘制一起卡住；放进异步主体里执行，至少能让 `runImport`
+   * 先返回 `{ importId }`（IPC 不被堵在返回上）。
+   *
+   * ⚠️ **但扫描本身仍是同步的**：它跑在 `runBody` 的第一个语句，此时还没有任何让位点，
+   * 所以「20k 文件的文件夹导入」在第一个文件被处理之前仍会冻几百 ms ~ 数秒。
+   * 要根治得把 `scanFolder` 改成异步分块遍历（与本次主循环让位是两个工单，别混在一起改）。
+   * 单文件导入这里只是一次 `map`，语义与原来完全一致。
    */
   collect: () => CollectResult
   folderId: number | null
@@ -203,6 +271,12 @@ interface RunImportOptions {
  * ⚠️ **`importFiles` 的对外签名与可观测行为必须一字不变** —— 13 个冒烟文件直接 import 它。
  * 抽取时逐字保留了原来的顺序（stat → 扩展名 → 哈希/查重 → 命名 → 物理复制 → 入库 → 进度）、
  * 批提交区间（500 条）、以及「`skipped` 混装重复与不支持格式」的语义。
+ *
+ * ⚠️ **循环里现在有 `await`（每 `YIELD_EVERY` 个文件让位一次），所以事务边界是硬约束**：
+ * 项目铁律是「事务内禁止出现 await」—— 一旦开着事务让位，其它同步 IPC 就会读到未提交的
+ * 中间态，甚至撞上 `BEGIN` 嵌套报错。因此让位**必须**遵守「`commitBatch()` → `await`」这个
+ * 顺序（`commitBatch` 在 `inTx === false` 时是空操作），绝不允许反过来。
+ * 详见循环 `finally` 里那段注释与 `YIELD_EVERY` 的说明。
  */
 function runImport(opts: RunImportOptions): { importId: number } {
   const { db, path: libPath } = requireCurrent()
@@ -212,8 +286,11 @@ function runImport(opts: RunImportOptions): { importId: number } {
   // 按内容去重也归设置管：关掉之后重复文件照样导入，靠 uniqueName 改名避开覆盖
   const dedupe = getSettings().importing.dedupe
 
-  // 异步执行，不阻塞 IPC 返回
-  ;(async () => {
+  /**
+   * 一次导入的**主体**。同步段只做 `importId` 分配与 `requireCurrent()`（见 `importChain`），
+   * 主体本身挂到串行队列尾巴上起跑 —— 这样 `runImport` 仍然立刻返回 `{ importId }`。
+   */
+  const runBody = async (): Promise<void> => {
     // 条目（文件夹导入时含递归扫描）在异步块里取得，不卡 IPC 返回
     const { entries, skipped: preSkipped } = opts.collect()
     const total = entries.length
@@ -274,7 +351,18 @@ function runImport(opts: RunImportOptions): { importId: number } {
 
     let done = 0, added = 0, skipped = preSkipped, renamed = 0
     const failed: ImportFailItem[] = []
+    /**
+     * 单个事务**最多**攒这么多条再提交。
+     *
+     * 注意：循环里让位前也会调 `commitBatch()`（见 `finally`），所以实际提交间隔通常远小于 500
+     * —— `BATCH` 现在是「单事务条数上限」，防止让位被某种原因跳过时事务无限长、WAL 无限膨胀。
+     */
     const BATCH = 500
+    /**
+     * 上一次让位的时间戳，供 `YIELD_MS` 时间闸判断（见 `YIELD_EVERY` / `YIELD_MS`）。
+     * 初值取进入循环的时刻：让位是「防止单段太长」，第一段也照样要受 50ms 约束。
+     */
+    let lastYield = Date.now()
     let inTx = false
     // 当前事务里「已 INSERT、尚未 COMMIT」的条数。用它（而不是 `added % BATCH`）来判断是否该成批提交：
     // COMMIT 失败时会从 `added` 里扣回本批条数，`added` 会回退。`added % BATCH` 在本实现下其实仍成立
@@ -285,9 +373,11 @@ function runImport(opts: RunImportOptions): { importId: number } {
     /**
      * 提交当前批次。**自己永不抛出** —— 这是本函数存在的全部意义。
      *
-     * 为什么要这样：两处 COMMIT（批中间 / 收尾）任一处把异常抛出去都会坏事 ——
+     * 为什么要这样：三处 COMMIT（批中间 / **让位前** / 收尾）任一处把异常抛出去都会坏事 ——
      *   · 批中间那处若抛出，会被外层「逐文件」的 catch 捕获、误记成「某个文件失败」，
      *     而 `added` 在这之前已经自增过 → 计数虚报；
+     *   · 让位前那处更糟：它就在 `finally` 里，抛出会让异常从循环里逃出去、整次导入半途中断，
+     *     后面的文件一个都不处理，用户却只看到"导入结束"；
      *   · 收尾那处若抛出，原本被空 catch 静默吞掉 → 文件已物理拷入库、索引却没落盘，
      *     用户却照常看到 `import:done` 的「导入成功」。
      *
@@ -440,6 +530,33 @@ function runImport(opts: RunImportOptions): { importId: number } {
           opts.onProgress?.({ importId, done, total })
           BrowserWindow.getAllWindows()[0]?.webContents.send('import:progress', { importId, done, total })
         }
+        /*
+         * 让位（P0 修复）：每 `YIELD_EVERY` 个文件、或距上次让位已超 `YIELD_MS`，
+         * **先提交当前批次、再**把事件循环还回去一轮。否则整段导入期间主进程被钉死，
+         * `stash://` 与所有 IPC 都无响应（见 `YIELD_EVERY` 的实测数据）。
+         *
+         * ⚠️ 顺序绝不能反：`commitBatch()` → `await`。
+         *   · 事务内出现 `await` 是项目铁律禁止的 —— 让位期间其它同步 IPC 会读到本批
+         *     「已 INSERT 未 COMMIT」的中间态，甚至和自己的 `BEGIN` 撞成嵌套事务报错；
+         *   · `commitBatch()` 自己**永不抛出**（失败会 ROLLBACK、扣回 `added` 并往 `failed`
+         *     追加一条 batch 记录），所以放在 `finally` 里也不会污染逐文件失败语义；
+         *   · 它返回时 `inTx` **一定**是 false（成功路径与失败路径都置 false，`!inTx` 时直接
+         *     返回），因此 `await` 之后继续循环时事务一定是关的，下一处
+         *     `if (!inTx) { db.exec('BEGIN') … }` 会正常开新事务。
+         *
+         * 为什么放在 `finally` 而不是循环体末尾：跳过 / 重复 / 失败三种分支都必须计数与让位，
+         * 只有 `finally` 覆盖全部路径（与上面 `done++` 同一个理由）。
+         * `await` 出现在 `finally` 里是合法的 —— 外层 `runBody` 是 async 函数，`continue` 会等它
+         * 恢复后才继续下一轮，不会丢条目。
+         *
+         * `done < total` 的守门：最后一个文件处理完循环就结束了，再让位一次纯属浪费一次
+         * 事件循环往返（收尾那次 `commitBatch()` 在循环外照常执行）。
+         */
+        if (done < total && (done % YIELD_EVERY === 0 || Date.now() - lastYield >= YIELD_MS)) {
+          commitBatch()
+          await yieldToLoop()
+          lastYield = Date.now()
+        }
       }
     }
     // 收尾提交最后不足一批的剩余（`inTx === false` 时是空操作，不会再碰已提交的批次）。
@@ -449,7 +566,16 @@ function runImport(opts: RunImportOptions): { importId: number } {
     const result: ImportResult = { importId, added, skipped, renamed, failed }
     opts.onDone?.(result)
     BrowserWindow.getAllWindows()[0]?.webContents.send('import:done', result)
-  })().catch((e) => {
+  }
+  /*
+   * 排队执行（见 `importChain`）。两个细节必须保持：
+   *  · `.catch` 挂在**这一轮**后面 —— 它把主体抛出的异常转成 `import:done`，处理完返回
+   *    `undefined`，因此 `importChain` **永远不会**变成 rejected。若让链自身进入 rejected，
+   *    后续每一个 `importChain.then(...)` 都会被连带拒绝，导入从此再也跑不起来；
+   *  · 排队与让位是两件不同的事：**排队**管「导入与导入之间」，**让位**管「导入与其它 IPC
+   *    之间」。两者叠加后，同一时刻只有一个导入在开事务，且它的事务一定关着的时候才让位。
+   */
+  importChain = importChain.then(runBody).catch((e) => {
     /*
      * 顶层异常也**必须**走完 done 通道。
      *
@@ -475,7 +601,16 @@ function runImport(opts: RunImportOptions): { importId: number } {
     } catch {
       /* 回调抛错不能挡住下面的 IPC 广播 */
     }
-    BrowserWindow.getAllWindows()[0]?.webContents.send('import:done', result)
+    try {
+      BrowserWindow.getAllWindows()[0]?.webContents.send('import:done', result)
+    } catch {
+      /*
+       * 这条 try 是给**串行队列**兜底的：本回调是 `importChain` 的最后一环，一旦它抛出，
+       * `importChain` 就会变成 rejected —— 下一次导入的 `.then(runBody)` 会被连带跳过
+       * （文件一个都不处理，却照样收到一条 done），再下一次才自愈。窗口正在销毁时
+       * `webContents.send` 会抛 `Object has been destroyed`，正是这种情形。
+       */
+    }
   })
 
   return { importId }
@@ -614,7 +749,8 @@ export function importFolder(args: ImportFolderArgs): { importId: number } {
    */
   const atRoot = args.folderId == null && named
   return runImport({
-    // 扫描放进 runImport 的异步块里跑（同步 readdir 上千个目录会卡主进程）
+    // 扫描放进 runImport 的异步主体里跑：先让 IPC 拿到 importId 返回（扫描本身仍是同步的，
+    // 见 `RunImportOptions.collect` 的 ⚠️ —— 那是另一条待办，不在这里改）
     collect: () => {
       const { entries, skipped } = scanFolder(args.rootPath)
       if (!named) return { entries, skipped }

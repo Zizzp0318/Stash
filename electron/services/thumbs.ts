@@ -8,6 +8,9 @@ import { BrowserWindow } from 'electron'
 import sharp, { type Sharp, type Metadata } from 'sharp'
 import { FFMPEG } from './ffmpeg'
 import { requireCurrent, getLibrary } from './library'
+// 只用类型：`import type` 在编译后被整行抹掉，**不会**给 db.ts 加运行时依赖
+// （db.ts → derived.ts，thumbs.ts → derived.ts；走值导入迟早把这条边变成环）。
+import type { DB } from './db'
 import { getSettings } from './config'
 import { isThumbHash, relFromLib } from './paths'
 import { thumbSinkWhere } from './derived'
@@ -76,10 +79,41 @@ function quality(): number {
  * 本项目其余五处（assets / library / compress / watcher / preview）都校验了，只有这里漏 ——
  * 而它恰恰是写 `.thumbs` 的主路径。调用方（`ensureOne` / `ensureBatch`）现在都先过类型守卫，
  * 所以这个 throw 正常永不触发；真触发了说明新调用点忘了守卫，宁可报错也别写脏文件。
+ *
+ * ⚠️ **`libPath` 必须是调用方捕获好的那个库，不能在这里 `requireCurrent()`**（P1 跨库写缺陷）：
+ * 本函数是「拼输出路径」，调用它的地方全在 `ensureOne` 的异步链上（`await` 解码/截帧之后才落盘）。
+ * 在函数内部现取当前库 = 把 A 库的缩略图写进 B 库的 `.thumbs/{hashA}/`（内容与 hash 对不上，
+ * 那张图之后永远显示错图）。调用方传进来的 libPath 才是「这个 job 属于哪个库」的唯一真相。
  */
-function thumbFile(hash: string, size: ThumbSize): string {
+function thumbFile(hash: string, size: ThumbSize, libPath: string): string {
   if (!isThumbHash(hash)) throw new Error('ERR_BAD_CONTENT_HASH')
-  return join(requireCurrent().path, '.thumbs', hash, `${size}.webp`)
+  return join(libPath, '.thumbs', hash, `${size}.webp`)
+}
+
+/**
+ * 「`libPath` 这个库**现在还是**当前库吗？是就返回它的 db，否则返回 null」——
+ * **所有「`await` 之后要写库」的地方都必须先过这里**。
+ *
+ * 为什么必须有（QA 真机复现的 P1 数据正确性缺陷）：缩略图 job 只在**出队时**核对过一次库
+ * （`pump` 里的 `libPathNow() !== job.libPath`），而真正的写库发生在若干个 `await` 之后
+ * （HEIC 解码 / sharp 编码 / ffmpeg 截帧 / probe …），这期间用户完全可以切库。
+ * 只要写库时用 `requireCurrent()` 现取，就会拿 **B 库的 db** 去写 **A 库 job 的 id** ——
+ * B 库里 id 相同的那一行被写成 A 库文件的 `1440×960` + 色板；而且 `writeImageMeta` 是
+ * 「`width != null` 就 return」的幂等写法 → **写错一次永久错**，重开库跑透回填也洗不掉。
+ * （QA 结论：切库时机 200ms，5 个时机命中 2 个；B 的 `note.txt` 被写成 A 的 HEIC 尺寸。）
+ *
+ * 语义刻意定成「**静默放弃**」而不是抛错：库切了不是错误，是正常用户操作；
+ * 抛错会打断 `pump()` 的 `.finally(finishJob)` 链路（批次结不掉、`running` 泄漏）。
+ * 放弃也是安全的 —— 新库自己的 backfill 会把它的素材重新入队，旧库下次开库也会重跑。
+ */
+function dbIf(libPath: string): DB | null {
+  try {
+    const cur = requireCurrent()
+    return cur.path === libPath ? cur.db : null
+  } catch {
+    // 没库（切库中途 / 已关库）：同样放弃
+    return null
+  }
 }
 
 /**
@@ -290,14 +324,25 @@ export function failedThumbCount(): number {
   return failedThumbs.size
 }
 
-async function ensureOne(asset: { id: number; type: string; ext: string; content_hash: string | null; rel_path: string }, size: ThumbSize): Promise<{ path: string; generated: boolean; hash: string } | null> {
+/**
+ * 生成一个缩略图。
+ *
+ * `libPath` 是**这个 job 所属的库**（由 `pump` 从 `job.libPath`、`ensureThumb` 从
+ * `requireCurrent().path` 显式传进来）。本函数内部**一处 `requireCurrent()` 都不许有**：
+ * 它是整条异步链（解码 → 编码 → 落盘 → 回写元信息）的起点，中途每一个 `await` 之后当前库
+ * 都可能已经变成别的库，现取就会把 A 库的产物/元信息写进 B 库（见 `dbIf` 的注释与 QA 复现）。
+ */
+async function ensureOne(asset: { id: number; type: string; ext: string; content_hash: string | null; rel_path: string }, size: ThumbSize, libPath: string): Promise<{ path: string; generated: boolean; hash: string } | null> {
   // 形状不合法的 hash 一律当"没有 hash"：不拿它拼路径（见 thumbFile 的说明）
   const hash = asset.content_hash
   if (!isThumbHash(hash)) return null
-  const out = thumbFile(hash, size)
+  // ⚠️ 顺序不能反：**先**定下 libPath（已在入参里），**再**算 out。
+  // 早先是 `const out = thumbFile(hash, size)` 在前、`const libPath = requireCurrent().path` 在后 ——
+  // 而 `thumbFile` 内部自己 `requireCurrent()`，于是 out 属于「调用这一刻的库」，
+  // abs/tmp/写入却可能属于「另一个库」，是同一个缺陷的第二种形态。
+  const out = thumbFile(hash, size, libPath)
   if (existsSync(out)) return { path: out, generated: false, hash }
 
-  const libPath = requireCurrent().path
   const abs = join(libPath, ...asset.rel_path.split('/'))
   if (!existsSync(abs)) {
     // 源文件不在：这不是「解码失败」，但同样别让回填每轮都去捞它 —— 记黑名单，等文件回来
@@ -324,26 +369,34 @@ async function ensureOne(asset: { id: number; type: string; ext: string; content
         .toFile(tmp)
     } else if (asset.type === 'video') {
       const frame = tmpPath(out, '.frame.png')
-      await extractFrame(abs, frame)
+      // 截帧回调里也会写库（时长/分辨率）→ 必须把 libPath 带进去
+      await extractFrame(abs, frame, libPath)
       await sharp(frame)
         .resize({ width: SIZES[size], height: SIZES[size], fit: 'inside', withoutEnlargement: true })
         .webp({ quality: quality() })
         .toFile(tmp)
       try { unlinkSync(frame) } catch { /* ignore */ }
     } else {
-      // 音频/文本占位图（全局缓存一份，按需复制）
-      const ph = await placeholder(asset.type)
+      // 音频/文本占位图（全局缓存一份，按需复制）—— 缓存键与落盘目录都按传入的库算
+      const ph = await placeholder(asset.type, libPath)
       copyFileSync(ph, tmp)
       // 音频：顺带把时长写回索引
       if (asset.type === 'audio') {
         try {
           const info = await probe(abs)
-          requireCurrent().db.prepare('UPDATE assets SET duration_ms=? WHERE id=? AND duration_ms IS NULL')
-            .run(Math.round(info.durationMs), asset.id)
+          // ⚠️ `await probe()` 之后库可能已经切了：这里**不能**用 `requireCurrent()`，
+          // 否则会把 A 库音频的时长写进 B 库 id 相同的行（QA 复现的正是这一族）。
+          // dbIf 返回 null = 库变了 → 静默放弃写回，等 B/下次开 A 时各自重跑。
+          const db = dbIf(libPath)
+          if (db) {
+            db.prepare('UPDATE assets SET duration_ms=? WHERE id=? AND duration_ms IS NULL')
+              .run(Math.round(info.durationMs), asset.id)
+          }
         } catch { /* ignore */ }
       }
     }
-    renameTmp(tmp, out)
+    // 落盘 + 记字节账：libPath 必须带上（`await` 之后的写入，库可能已切 → 不记账）
+    renameTmp(tmp, out, libPath)
     return { path: out, generated: true, hash }
   } catch {
     try { unlinkSync(tmp) } catch { /* ignore */ }
@@ -371,19 +424,36 @@ function tmpPath(out: string, ext = '.tmp'): string {
  * 顺带把「这次写入让 `.thumbs` 长了多少字节」记进账本（`usage.bumpThumbsBytes`）——
  * 覆盖写要**先减旧文件的大小**，否则反复重建缩略图会把账越记越大。
  * 账本不存在时 bump 是空操作（等 `recountThumbsBytesAsync()` 给出真值）。
+ *
+ * ⚠️ **落盘之后必须再确认库没变**：`bumpThumbsBytes` 内部走 `usage.ts` 的
+ * `requireCurrent().db`，在这里现取就会把 **A 库缩略图的字节记进 B 库的账本**。
+ * QA 实测（切库 30ms）：A 的 `grid.webp`（14,928B）在切库后落盘 →
+ * B 的 `meta.thumbs_bytes` 2100 → 17028（正好 +14928），可 B 的 `.thumbs` 磁盘一点没变、
+ * A 自己的账本仍是 0 —— 一个纯粹的错账，指向「不存在的缓存占用」。
+ *
+ * 所以库变了就**干脆不记**：宁可少记。少记能自愈（账本缺失/异常时
+ * `recountThumbsBytesAsync()` 会重算真值），记错**不会**自愈（缓存字节数是纯增量记账，
+ * 没人会因为「数字不对」去重扫磁盘）。
+ * 注意 `renameSync` 本身照旧要执行 —— 那是把 A 的缩略图放进 A 的 `.thumbs`，完全无害。
  */
-function renameTmp(tmp: string, out: string): void {
+function renameTmp(tmp: string, out: string, libPath: string): void {
   let before = 0
   try { before = statSync(out).size } catch { /* 首次生成，没有旧文件 */ }
   let after = 0
   try { after = statSync(tmp).size } catch { /* 理论上不会：刚写完 */ }
   try { unlinkSync(out) } catch { /* ignore */ }
   renameSync(tmp, out)
-  bumpThumbsBytes(after - before)
+  // 库已切换（或已关库）：账本不记（见上：少记可自愈，错账不会）
+  if (dbIf(libPath)) bumpThumbsBytes(after - before)
 }
 
-/** ffmpeg 截帧：取 10% 处（不足 1s 取 0s），同时把时长/分辨率写回 assets */
-function extractFrame(abs: string, outPng: string): Promise<void> {
+/**
+ * ffmpeg 截帧：取 10% 处（不足 1s 取 0s），同时把时长/分辨率写回 assets。
+ *
+ * `libPath` 一路带到 `writeVideoMeta` —— 回调是在 ffmpeg 子进程 `close` 之后才跑的，
+ * 那时早已过了好几个异步边界，库完全可能已经切了（见 `dbIf`）。
+ */
+function extractFrame(abs: string, outPng: string, libPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     // 先跑一次 -i 探测元信息（ffmpeg 打印在 stderr）
     probe(abs)
@@ -394,7 +464,7 @@ function extractFrame(abs: string, outPng: string): Promise<void> {
         p.on('close', (code) => {
           if (code === 0 && existsSync(outPng)) {
             // 元信息回写（首次）—— 写法与「命中缓存时补写」共用 `writeVideoMeta`
-            writeVideoMeta(info, abs)
+            writeVideoMeta(info, abs, libPath)
             resolve()
           } else reject(new Error(`ffmpeg exit ${code}`))
         })
@@ -480,18 +550,22 @@ const placeholderPending = new Map<string, Promise<string>>()
  * 键只用 type 的话，切库后 `placeholderCache.get(type)` 会命中**上一个库**的
  * `.thumbs/placeholder-audio.webp` 绝对路径，然后被 `copyFileSync` 复制进新库 ——
  * 内容虽然一样，但拿旧库的路径当新库的缓存用是错的（旧库被删/移动后才自愈）。
+ *
+ * ⚠️ 库路径由**调用方显式传入**（`ensureOne` 传 `job.libPath`），**不再**在这里
+ * `requireCurrent()`：本函数在 `ensureOne` 的异步链上被调，现取会把 A 库的占位图
+ * 当成 B 库的缓存（也把生成目录算成 B 的 `.thumbs`）。见 `dbIf` 的说明。
  */
-function placeholderKey(type: string): string {
-  return `${requireCurrent().path}|${type}`
+function placeholderKey(libPath: string, type: string): string {
+  return `${libPath}|${type}`
 }
 
-function placeholder(type: string): Promise<string> {
-  const key = placeholderKey(type)
+function placeholder(type: string, libPath: string): Promise<string> {
+  const key = placeholderKey(libPath, type)
   const hit = placeholderCache.get(key)
   if (hit && existsSync(hit)) return Promise.resolve(hit)
   const pending = placeholderPending.get(key)
   if (pending) return pending // 已经有人在生成了，等他就行
-  const p = generatePlaceholder(key, type).finally(() => placeholderPending.delete(key))
+  const p = generatePlaceholder(key, type, libPath).finally(() => placeholderPending.delete(key))
   placeholderPending.set(key, p)
   return p
 }
@@ -565,8 +639,15 @@ const PLACEHOLDER_SVG: Record<'audio' | 'text' | 'file', string> = {
 </svg>`
 }
 
-async function generatePlaceholder(key: string, type: string): Promise<string> {
-  const out = join(requireCurrent().path, '.thumbs', `placeholder-${type}-v${PLACEHOLDER_REV}.webp`)
+/**
+ * 生成占位图（single-flight 由 `placeholder` 保证）。
+ *
+ * `key` 里已经带了库路径（见 `placeholderKey`），`libPath` 单独传只是为了**写文件用**：
+ * 落盘目录必须是「这个 job 所属的库」的 `.thumbs`，不能用当前库 —— 否则切库后
+ * 会把 A 的占位图写进 B（B 的 `.thumbs` 多出一个它不该有的文件，还会污染 B 的缓存判据）。
+ */
+async function generatePlaceholder(key: string, type: string, libPath: string): Promise<string> {
+  const out = join(libPath, '.thumbs', `placeholder-${type}-v${PLACEHOLDER_REV}.webp`)
   if (existsSync(out)) {
     placeholderCache.set(key, out)
     return out
@@ -581,7 +662,7 @@ async function generatePlaceholder(key: string, type: string): Promise<string> {
   const buf = await sharp(Buffer.from(svg)).webp({ quality: quality() }).toBuffer()
   const tmp = tmpPath(out)
   writeFileSync(tmp, buf)
-  renameTmp(tmp, out) // 原子替换：失败也只可能留下临时文件，最终路径要么没有、要么是完整的
+  renameTmp(tmp, out, libPath) // 原子替换：失败也只可能留下临时文件，最终路径要么没有、要么是完整的
   placeholderCache.set(key, out)
   return out
 }
@@ -597,7 +678,7 @@ async function generatePlaceholder(key: string, type: string): Promise<string> {
  * 范围只限 audio/text/file：图片/视频的真实缩略图一张都不碰。
  */
 export function migratePlaceholderThumbs(): { removed: number; rev: number } {
-  const { db } = requireCurrent()
+  const { db, path: libPath } = requireCurrent()
   const row = db.prepare("SELECT value FROM meta WHERE key='placeholder_rev'").get() as
     | { value?: string }
     | undefined
@@ -611,7 +692,7 @@ export function migratePlaceholderThumbs(): { removed: number; rev: number } {
     if (!isThumbHash(r.content_hash)) continue
     for (const size of ['grid', 'detail'] as const) {
       try {
-        unlinkSync(thumbFile(r.content_hash, size))
+        unlinkSync(thumbFile(r.content_hash, size, libPath))
         removed++
       } catch {
         /* 本来就没生成过：正常，不算失败 */
@@ -651,14 +732,27 @@ export function orientedDims(m: Metadata): { width: number; height: number } {
   return swap ? { width: h, height: w } : { width: w, height: h }
 }
 
-async function writeImageMeta(asset: { id: number; rel_path: string; ext: string }): Promise<void> {
-  const { db } = requireCurrent()
-  const row = db.prepare('SELECT width FROM assets WHERE id=?').get(asset.id) as { width: number | null } | undefined
+/**
+ * 给图片素材补写**显示尺寸**（幂等：`width != null` 就早退）。
+ *
+ * `libPath` 由调用方（`writeIndexFields` ← `pump` 的 `job.libPath`）显式传入，
+ * 函数内部**不再** `requireCurrent()`：中间的 `await openImageSource(...).metadata()`
+ * 是一次真解码（HEIC 要几十~几百毫秒），切库就发生在这个窗口里。
+ * 写库前必须再过一次 `dbIf(libPath)` —— 返回 null 就**静默放弃**（见 `dbIf` 的说明：
+ * 这里的 UPDATE 是「写一次就不再改」的幂等写法，写错永久错，QA 已在真机复现）。
+ */
+async function writeImageMeta(asset: { id: number; rel_path: string; ext: string }, libPath: string): Promise<void> {
+  const db0 = dbIf(libPath)
+  if (!db0) return // 进来时库已经不对：连读都不用读
+  const row = db0.prepare('SELECT width FROM assets WHERE id=?').get(asset.id) as { width: number | null } | undefined
   if (!row || row.width != null) return // 已写过
-  const abs = join(requireCurrent().path, ...asset.rel_path.split('/'))
+  const abs = join(libPath, ...asset.rel_path.split('/'))
   try {
     // HEIC 也走这里（`openImageSource` 先解码）：否则这三个扩展名的卡片永远按 0×0 排版
     const { width, height } = orientedDims(await (await openImageSource(abs, asset.ext)).metadata())
+    // ⚠️ 解码之后**重新确认**库还是同一个：变了就放弃写回（绝不写进新库 id 相同的行）
+    const db = dbIf(libPath)
+    if (!db) return
     db.prepare('UPDATE assets SET width=?, height=? WHERE id=?').run(width, height, asset.id)
   } catch { /* 解析失败忽略 */ }
 }
@@ -674,17 +768,26 @@ async function writeImageMeta(asset: { id: number; rel_path: string; ext: string
  * 算不出来只可能是解码失败，而那时 sharp 会立刻抛错，重试成本极低。
  * （对比 `genmeta` 那边必须用状态位：那里「本来就没元数据」是**常态**，会无限重扫。）
  */
-async function writeIndexFields(asset: { id: number; rel_path: string; ext: string }): Promise<void> {
-  await writeImageMeta(asset)
+async function writeIndexFields(asset: { id: number; rel_path: string; ext: string }, libPath: string): Promise<void> {
+  // 尺寸那条自己会过 `dbIf`（见 `writeImageMeta`）；这里继续用同一个 libPath，不现取当前库
+  await writeImageMeta(asset, libPath)
   if (!getSettings().importing.palette) return
-  const { db } = requireCurrent()
-  const row = db.prepare('SELECT palette FROM assets WHERE id=?').get(asset.id) as
+  // `await writeImageMeta` 之后又是新的异步边界 → 读之前先确认库没变。
+  // 读和写是**两个** await 边界（中间还夹着 `computePalette` 的一次完整解码），
+  // 所以下面写 palette 之前要再确认一次，不能复用这次拿到的 db。
+  const db0 = dbIf(libPath)
+  if (!db0) return
+  const row = db0.prepare('SELECT palette FROM assets WHERE id=?').get(asset.id) as
     | { palette: string | null }
     | undefined
   if (!row || row.palette != null) return
-  const abs = join(requireCurrent().path, ...asset.rel_path.split('/'))
+  const abs = join(libPath, ...asset.rel_path.split('/'))
   const pal = await computePalette(abs, asset.ext)
-  if (pal) db.prepare('UPDATE assets SET palette=? WHERE id=?').run(pal, asset.id)
+  if (!pal) return
+  // 算色板可能要几百毫秒（HEIC 全解码）→ 写回前**重新确认**库还是同一个
+  const db = dbIf(libPath)
+  if (!db) return
+  db.prepare('UPDATE assets SET palette=? WHERE id=?').run(pal, asset.id)
 }
 
 /**
@@ -692,9 +795,16 @@ async function writeIndexFields(asset: { id: number; rel_path: string; ext: stri
  *
  * 抽成一处是为了让两条路径共用同一份写法：① 生成缩略图时由 `extractFrame` 调；
  * ② 缩略图**命中缓存**时由 `writeVideoMetaIfPending` 调。分头各写一份迟早跑偏。
+ *
+ * `libPath` 必须由调用方带进来 + 写前过 `dbIf`：**两个调用点都在异步边界之后**
+ * （① ffmpeg 子进程 `close` 回调里；② `await probe()` 之后）。用 `requireCurrent()` 现取，
+ * 就会把 A 库视频的时长/分辨率写进 B 库 `rel_path` 相同的行（跨库写，QA 已复现同类）。
+ * 注意这条 UPDATE 的定位键是 `rel_path` 而不是 id —— 写进错库时命中的是「另一个库中
+ * 相对路径恰好相同的素材」，比 id 撞车更隐蔽。
  */
-function writeVideoMeta(info: ProbeInfo, abs: string): void {
-  const { db, path: libPath } = requireCurrent()
+function writeVideoMeta(info: ProbeInfo, abs: string, libPath: string): void {
+  const db = dbIf(libPath)
+  if (!db) return // 库已切换 / 已关库：静默放弃写回（不是错误，见 dbIf 的说明）
   db.prepare('UPDATE assets SET duration_ms=?, width=?, height=? WHERE rel_path=? AND duration_ms IS NULL').run(
     Math.round(info.durationMs),
     info.width,
@@ -714,16 +824,18 @@ function writeVideoMeta(info: ProbeInfo, abs: string): void {
  * 只 probe、**不截帧**（缩略图本来就在，不需要帧）。失败不重试也不写哨兵 ——
  * `duration_ms` 仍为 NULL，下次 backfill / 导入会把它再捞回来。
  */
-async function writeVideoMetaIfPending(asset: { id: number; rel_path: string }): Promise<void> {
-  const { db, path: libPath } = requireCurrent()
-  const row = db.prepare('SELECT duration_ms FROM assets WHERE id=?').get(asset.id) as
+async function writeVideoMetaIfPending(asset: { id: number; rel_path: string }, libPath: string): Promise<void> {
+  const db0 = dbIf(libPath)
+  if (!db0) return
+  const row = db0.prepare('SELECT duration_ms FROM assets WHERE id=?').get(asset.id) as
     | { duration_ms: number | null }
     | undefined
   if (!row || row.duration_ms != null) return
   const abs = join(libPath, ...asset.rel_path.split('/'))
   if (!existsSync(abs)) return
   try {
-    writeVideoMeta(await probe(abs), abs)
+    // `await probe()` 是异步边界（ffmpeg 子进程），写回由 `writeVideoMeta` 自己再过一次 dbIf
+    writeVideoMeta(await probe(abs), abs, libPath)
   } catch {
     /* 探测失败：保持 NULL，下次再试 */
   }
@@ -923,18 +1035,22 @@ function pump(): void {
       settleBatch(job)
       continue
     }
-    ensureOne(job.asset, job.size)
+    ensureOne(job.asset, job.size, job.libPath)
       .then(async (r) => {
         // 缩略图可用就补写索引字段。
         // ⚠️ **不要再要求 `r.generated`**（这里原本是 `r?.generated && ...`）：
         // 缩略图命中缓存的素材同样要补写 —— 否则 palette/width（图片）、duration_ms（视频）
         // 为空的存量素材永远补不上，只能「清理缓存 + 重建」。详见 ensureBatch 里 indexFields 的注释。
+        //
+        // ⚠️ `job.libPath` 必须**一路传下去**：这里是 `await ensureOne` 之后的异步边界，
+        // 当前库随时可能已经不是 job 所属的库了；不传的话下游会用 `requireCurrent()`
+        // 把 A 库素材的尺寸/色板/时长写进 B 库 id 相同的行（QA 真机复现的 P1）。
         if (r && job.size === 'grid') {
           if (job.asset.type === 'image') {
-            await writeIndexFields(job.asset)
+            await writeIndexFields(job.asset, job.libPath)
           } else if (job.asset.type === 'video' && !r.generated) {
             // 生成路径的时长回写已在 `extractFrame` 里做了；只有「命中缓存」这条要在这里补
-            await writeVideoMetaIfPending(job.asset)
+            await writeVideoMetaIfPending(job.asset, job.libPath)
           }
         }
       })
@@ -1020,6 +1136,10 @@ export function ensureBatch(
     limit?: number
   }
 ): { queued: number; capped: boolean } {
+  // 库在**函数入口**捕获一次，后面入队、拼缩略图路径、记 job.libPath 都用它。
+  // 本函数自身是同步的（没有 await），所以捕获点 = 执行点；显式携带是为了让
+  // 「这个 job 属于哪个库」在队列里有一个不可变的事实来源（见 Job.libPath）。
+  const libPath = requireCurrent().path
   // grid 顺带回写尺寸与色板 → 「索引里缺这两个字段」的也要进队列（虽然缩略图早就在了）
   const sink = size === 'grid' ? indexFieldsSinkIds(getSettings().importing.palette) : new Set<number>()
   /*
@@ -1048,7 +1168,7 @@ export function ensureBatch(
     if (isThumbFailed(a.id, size, h)) return false
     if (sink.has(a.id)) return true // 索引字段欠账：缩略图在也要跑一遍（见 indexFieldsSinkIds 的注释）
     if (haveGrid) return !haveGrid.has(h)
-    return !existsSync(thumbFile(h, size))
+    return !existsSync(thumbFile(h, size, libPath))
   })
   // 全量批次已经用逐条判断把整库重新捞了一遍 → 目录集合重新可信，标记可以洗白了。
   // （小批次不消费：否则紧随其后的全量回填又会被目录集合骗过去。）
@@ -1064,7 +1184,6 @@ export function ensureBatch(
   const take = limit > 0 ? fresh.slice(0, limit) : fresh
   const capped = take.length < fresh.length
   const id = ++batchSeq
-  const libPath = requireCurrent().path
   batches.set(id, { total: take.length, done: 0, cb: onDone ?? null })
   queue.push(...take.map((asset) => ({ asset, size, batch: id, libPath, lowPriority: opts?.lowPriority === true })))
   pump()
@@ -1082,11 +1201,13 @@ export function ensureBatch(
  * 拿到一个「没有对应产物」的 hash 去拼 URL。
  */
 export async function ensureThumb(assetId: number, size: ThumbSize): Promise<{ url: string | null; generated: boolean; hash: string | null }> {
-  const { db } = requireCurrent()
+  const { db, path: libPath } = requireCurrent()
   const asset = db.prepare('SELECT id, type, ext, content_hash, rel_path FROM assets WHERE id=?').get(assetId) as
     | { id: number; type: string; ext: string; content_hash: string | null; rel_path: string }
     | undefined
   if (!asset) throw new Error('ERR_ASSET_NOT_FOUND')
-  const r = await ensureOne(asset, size)
+  // 与 `pump` 同一条契约：把「这条素材属于哪个库」显式交给 `ensureOne`，
+  // 它内部一次 `requireCurrent()` 都不调（IPCS 期间用户同样可能切库）。
+  const r = await ensureOne(asset, size, libPath)
   return r ? { url: r.path, generated: r.generated, hash: r.hash } : { url: null, generated: false, hash: null }
 }
