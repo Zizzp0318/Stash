@@ -36,14 +36,7 @@ export const useLibraryStore = defineStore('library', () => {
   })
   const recent = ref<LibInfo[]>([])
 
-  /**
-   * 启动时自动恢复最近库失败的**原因**（原始错误码，展示时经 libErrorText 映射成人话）。
-   *
-   * 场景：最近打开的库是「太新」的库（由更新版本的 Stash 升级过）或被移动/删除了。
-   * 期望行为是**优雅退回欢迎页**并说清原因，而不是白屏/卡在加载态。
-   * 空串 = 没有失败。
-   */
-  const bootError = ref('')
+
 
   // ==================== 开库引导态（骨架屏的数据源，2026-11）====================
   //
@@ -307,7 +300,6 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   async function bootstrap(): Promise<void> {
-    bootError.value = ''
     /*
      * ⚠️ 先起骨架，再去问主进程「当前有没有库」。
      *
@@ -331,25 +323,21 @@ export const useLibraryStore = defineStore('library', () => {
       }
       return
     }
-    // ---------- 主进程没有当前库（从没开过，或启动时没恢复）----------
+    /*
+     * ---------- 主进程没有当前库 → **永远停在欢迎页**（v0.1.23 起的产品行为）----------
+     *
+     * 以前这里会「自动恢复最近打开的库」，用户的原话是：每次关掉再打开都直接进库，
+     * 想换库/新建库得先进去再切 —— 而欢迎页本来就在**下方列着全部最近库**（点一下即可进入），
+     * 于是「自动进库」只剩一个作用：让用户多走一步才能看到它们。
+     *
+     * 现在：开软件 = 欢迎页（新建库 / 打开库… / 最近打开 三块都在），**不碰任何库**。
+     * 附带收益：启动不再自动打开库，也就没有「最近库被移走 / 由新版升级过 → 启动时抛错」
+     * 这条要专门兜的失败路径（`bootError` 随之删除）；点哪个库、它的错误就报在欢迎页上。
+     *
+     * ⚠️ 主进程若**已经有**当前库（托盘恢复、冒烟预置、二次窗口），上面那条分支照旧接管 ——
+     * 这不是「自动恢复」，而是「会话里本来就有打开的库」，关掉窗口再唤起不该丢它。
+     */
     await loadRecent()
-    const last = recent.value[0]
-    if (last) {
-      // 有最近库：直接开。openLibrary 内部会再 beginBoot 一层，收尾同样交给 App 统一做
-      const e = await openLibrary(last.path, 'startup')
-      if (e) {
-        // 库目录可能已被移动/删除，或该库由更新版本的 Stash 升级过（ERR_LIBRARY_TOO_NEW）。
-        // 两种情况都从最近列表里剔除并**留在欢迎页**，同时把原因记下来给欢迎页展示 ——
-        // 绝不把异常往上抛（onMounted 里没人接，会变成未捕获异常/白屏），也绝不停在加载态。
-        recent.value = recent.value.filter((x) => x.path !== last.path)
-        bootError.value = e
-        console.warn(`[stash] 自动打开最近的库失败，已退回欢迎页：${last.path} —— ${e}`)
-        // openLibrary 失败时自己已经 endBoot 了一层，这里把 bootstrap 这层也收掉
-        endBoot()
-      }
-      return
-    }
-    // 从没打开过任何库 → 收掉骨架，留在欢迎页
     endBoot()
   }
 
@@ -362,9 +350,7 @@ export const useLibraryStore = defineStore('library', () => {
         endBoot()
         return r.error ?? '创建失败'
       }
-      // 成功进入一个库 → 之前那条「启动时最近库打不开」的理由已经与用户当下所见无关，清掉，
-      // 否则回到欢迎页时 `.w-err` 会弹出一条早已过期的错误（见 openLibrary/closeLibrary 同款注释）。
-      bootError.value = ''
+
       info.value = r.data ?? null
       useAssetStore().reset()
       await bootStep('meta')
@@ -402,10 +388,7 @@ export const useLibraryStore = defineStore('library', () => {
         endBoot()
         return r.error ?? '打开失败'
       }
-      // 成功打开一个库 → 清掉启动失败时留下的 bootError。
-      // 场景：启动时最近库是「太新」的库 → bootError='ERR_LIBRARY_TOO_NEW' → 用户手动打开一个正常库，
-      // 若不在这里清，之后关掉该库回到欢迎页时，那条与当前无关的旧错误又会冒出来（I5 带出的低危 UI 缺陷）。
-      bootError.value = ''
+
       info.value = r.data ?? null
       useAssetStore().reset()
       await bootStep('meta')
@@ -427,8 +410,7 @@ export const useLibraryStore = defineStore('library', () => {
 
   async function closeLibrary(): Promise<void> {
     await window.stash.library.close()
-    // 关库回到欢迎页 → 同样清掉陈旧的启动失败理由（否则它在欢迎页上「复活」）。
-    bootError.value = ''
+
     info.value = null
     folders.value = []
     tags.value = []
@@ -450,10 +432,7 @@ export const useLibraryStore = defineStore('library', () => {
     const isCurrent = info.value?.path.toLowerCase() === target.toLowerCase()
     const r = await window.stash.library.forget(target)
     if (!r.ok) return r.error ?? '移除失败'
-    // forget 与 open/create/close 同属「库生命周期成功动作」，成功时一并清掉 bootError：
-    // 移除的是当前库时用户直接回到欢迎页（与 closeLibrary 同一情形），留着陈旧文案一样会误导；
-    // 移除的是别的库时，用户的操作上下文也已改变，那条启动理由同样不再代表当下。
-    bootError.value = ''
+
     if (isCurrent) {
       useAssetStore().reset()
       info.value = null
@@ -484,7 +463,7 @@ export const useLibraryStore = defineStore('library', () => {
     usageRev.value++
   }
 
-  return { info, folders, tags, counts, recent, bootError, folderById, subtreeCount, recentTags, tagCount, bootstrap, createLibrary, openLibrary, closeLibrary, forgetLibrary, refreshCounts, usageRev, bumpUsage, loadMeta,
+  return { info, folders, tags, counts, recent, folderById, subtreeCount, recentTags, tagCount, bootstrap, createLibrary, openLibrary, closeLibrary, forgetLibrary, refreshCounts, usageRev, bumpUsage, loadMeta,
     collapsed, isCollapsed, toggleCollapse, expandTo,
     // 开库引导态（骨架屏）：`booting` 期间 App 渲染骨架层；阶段文案看 `bootStage`
     booting, bootStage, bootKind, bootStuckAfterMs, bootMinMs, endBoot, finishBoot, __testSlowBoot }

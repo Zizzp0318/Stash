@@ -71,9 +71,10 @@ async function createNew(): Promise<void> {
         <button class="w-btn small primary" :disabled="busy" @click="createNew">选择位置并创建</button>
       </div>
 
-      <!-- err = 本页操作（打开/新建）的报错；bootError = 启动时自动恢复最近库失败的原因
-           （例如最近库是「太新」的库 → 已由 store 退回欢迎页，这里把原因说清楚） -->
-      <div v-if="err || lib.bootError" class="w-err">{{ err || libErrorText(lib.bootError) }}</div>
+      <!-- err = 本页操作（打开/新建/点最近库）的报错，已由 libErrorText 翻成人话。
+           v0.1.23 起不再有 `bootError`：启动**不会**自动打开最近库，也就不存在
+           「启动时自动恢复失败」这种需要事后展示的陈旧理由。 -->
+      <div v-if="err" class="w-err">{{ err }}</div>
 
       <div v-if="lib.recent.length" class="w-recent">
         <div class="w-label">最近打开</div>

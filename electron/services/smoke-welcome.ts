@@ -376,9 +376,18 @@ export async function runSmokeWelcome(win: BrowserWindow): Promise<void> {
     writeVer(pTooA, '999')
     writeVer(pTooB, '999')
 
-    // —— D-TitleBar：把 good 顶到最近列表首位 → bootstrap 进库视图 → 从菜单切到「太新的库」——
+    // —— D-TitleBar：进库视图 → 从标题栏的库菜单切到「太新的库」→ 必须给人话 ——
+    // ⚠️ v0.1.23 起启动**不再自动开库**，所以「进库」要显式做：直接调 store 的 openLibrary
+    // （与欢迎页点「最近打开」同一条路径），不 reload —— reload 会走 `reloadWait()` 的
+    // 「先关库再刷新」语义，那样又回到欢迎页了。
     addRecentLibrary(pGood)
-    await reloadWait()
+    {
+      const piniaForOpen =
+        "document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('library')"
+      await rawJs(
+        `${piniaForOpen}.openLibrary(${JSON.stringify(pGood)}).then(() => null).catch((e) => String(e))`
+      )
+    }
     const inLibView = await waitUntil(`document.querySelector('.tab-select')`)
     await rawJs(`document.querySelector('.tab-select')?.click()`)
     const menuOpen = await waitUntil(`document.querySelector('.lib-menu .lib-menu-item .lm-path')`)
@@ -403,11 +412,22 @@ export async function runSmokeWelcome(win: BrowserWindow): Promise<void> {
     addRecentLibrary(pTooA) // recent = [tooA, good, tooB]
     await reloadWait()
     const eWelcome = await waitUntil(`document.querySelector('.welcome')`)
-    // bootstrap 是异步的（loadRecent → openLibrary 一个 IPC 往返）→ 落在欢迎页后还要等报错渲染出来，
-    // 否则会在「视图已在、但 bootError 尚未写」的窗口里读到空串（第一版就这么假绿过一次）。
-    const eErrShown = await waitUntil(`(document.querySelector('.w-err')?.textContent || '').trim().length > 0`)
-    const eBootErr = (await js(`document.querySelector('.w-err')?.textContent?.trim() ?? ''`)) as string
     const eInfoNull = (await rawJs('window.stash.library.getInfo().then((r) => r.data === null)')) === true
+    /*
+     * 「启动后**不**自作主张」的两条硬契约（v0.1.23）：
+     *   · `.w-err` 必须是空的 —— 用户还没点任何东西，不该先被一条错误吓一跳；
+     *   · 「最近打开」列表必须已经渲染出来 —— 这正是用户要的那块「下方可选」。
+     * 等一小段再读，避免在 loadRecent 回来之前读到空列表（假绿）。
+     */
+    const eRecentCount = await (async (): Promise<number> => {
+      for (let i = 0; i < 40; i++) {
+        const n = (await rawJs(`document.querySelectorAll('.w-recent .w-recent-item').length`)) as number
+        if (n > 0) return n
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      return 0
+    })()
+    const eErrTextAtBoot = (await js(`(document.querySelector('.w-err')?.textContent ?? '').trim()`)) as string
     // 正对照：装一个捕获阶段的「最近库点击」采集探针，证明下面那次点击真的打到了 .w-recent-item
     await rawJs(`(() => {
       window.__wClick = 0
@@ -427,36 +447,32 @@ export async function runSmokeWelcome(win: BrowserWindow): Promise<void> {
     const wErrShown = await waitUntil(`(document.querySelector('.w-err')?.textContent || '').trim().length > 0`)
     const wErr = (await js(`document.querySelector('.w-err')?.textContent?.trim() ?? ''`)) as string
     const wClick = (await rawJs('window.__wClick || 0')) as number
-    R.lib_welcome = { eWelcome, eErrShown, eBootErr, eInfoNull, clickedTooRecent, wErrShown, wErr, wClick, bootConsoleErr: [...bootConsoleErr] }
+    R.lib_welcome = {
+      eWelcome, eInfoNull, eRecentCount, eErrTextAtBoot,
+      clickedTooRecent, wErrShown, wErr, wClick, bootConsoleErr: [...bootConsoleErr]
+    }
 
-    // —— I5-QA-D bootError 生命周期（验证「清理」这一环）——
-    // 「声明/写入/清理/展示」四环里查「清理」：store 的 bootError 除了 bootstrap 开头置空，
-    // 还会不会在「成功打开另一个库 / 关闭库」时被清掉？直接读 Pinia store 取真值（不复用 DOM）。
+    // —— I5-QA-D：从欢迎页成功打开一个正常库 → 进库视图；再关库 → 回到欢迎页 ——
+    // （bootError 机制已随「启动不再自动恢复」一起删除，这里只保留「欢迎页 ↔ 库视图」的往返契约）
     const pinia = "document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('library')"
-    const qaBootBefore = (await rawJs(`${pinia}.bootError`)) as string
     const qaOpenGood = (await rawJs(
       `${pinia}.openLibrary(${JSON.stringify(pGood)}).then(() => null).catch((e) => String(e))`
     )) as string | null
-    const qaBootAfterOpen = (await rawJs(`${pinia}.bootError`)) as string
     const qaInfoAfterOpen = (await rawJs(`${pinia}.info ? ${pinia}.info.path : null`)) as string | null
     await rawJs(`${pinia}.closeLibrary()`)
     const qaWelcomeAgain = await waitUntil(`document.querySelector('.welcome')`)
     const qaErrTextAfterClose = (await js(
       `(document.querySelector('.w-err')?.textContent ?? '').trim()`
     )) as string
-    R.lib_QBoot = { qaBootBefore, qaOpenGood, qaBootAfterOpen, qaInfoAfterOpen, qaWelcomeAgain, qaErrTextAfterClose }
+    R.lib_QBoot = { qaOpenGood, qaInfoAfterOpen, qaWelcomeAgain, qaErrTextAfterClose }
 
-    // —— F2 **反向检查**：打开**失败**的库**绝不能**清空 bootError ——
-    // （否则「启动失败」那条提示会被随后一次失败的开库顺手清掉，用户什么也看不到。）
-    // 构造：先把 store.bootError 人为置成一条「启动失败残留」，再打开一个**不存在**的库（必然失败），
-    // 断言 bootError **原样保留**。openLibrary 的失败分支在 `if (!r.ok) return ...` 处提前返回、不碰 bootError。
-    const qaBootRevSet = 'ERR_LIBRARY_TOO_NEW'
-    await rawJs(`${pinia}.bootError = ${JSON.stringify(qaBootRevSet)}`)
+    // —— F2：点「最近打开」里一个**已不存在**的库 → 报错必须是人话、且不把界面卡住 ——
+    // （旧实现在启动时替用户开这个库，也就把错误报在启动路径上；现在改为用户点了才报，口径更诚实。）
     const qaFailOpen = (await rawJs(
       `${pinia}.openLibrary(${JSON.stringify(join(dirVer, 'no-such-lib-dir'))}).then((v) => String(v)).catch((e) => 'THROW:' + String(e))`
     )) as string | null
-    const qaBootAfterFail = (await rawJs(`${pinia}.bootError`)) as string
-    R.lib_QBootRev = { qaBootRevSet, qaFailOpen, qaBootAfterFail }
+    const qaStillWelcome = await waitUntil(`document.querySelector('.welcome')`)
+    R.lib_QBootRev = { qaFailOpen, qaStillWelcome }
 
     // —— 真实点击：关闭（两段契约：默认偏好「最小化到托盘」= 隐藏；关掉偏好后才是真关闭）——
     // 必须是最后一步：(b) 会销毁窗口
@@ -504,7 +520,7 @@ export async function runSmokeWelcome(win: BrowserWindow): Promise<void> {
     const B = (R.lib_B ?? {}) as { bOpen0?: string; bVer0?: string; bOpenNone?: string; bVerNone?: string }
     const C = (R.lib_C ?? {}) as { cThrow?: string; cFileAlive?: boolean; cIpc?: { ok?: boolean; error?: string }; cReopen?: string }
     const TB = (R.lib_titlebar ?? {}) as { inLibView?: boolean; menuOpen?: boolean; clickedTooInMenu?: boolean; tbErrShown?: boolean; tbErr?: string }
-    const WL = (R.lib_welcome ?? {}) as { eWelcome?: boolean; eErrShown?: boolean; eBootErr?: string; eInfoNull?: boolean; clickedTooRecent?: boolean; wErrShown?: boolean; wErr?: string; wClick?: number; bootConsoleErr?: string[] }
+    const WL = (R.lib_welcome ?? {}) as { eWelcome?: boolean; eInfoNull?: boolean; eRecentCount?: number; eErrTextAtBoot?: string; clickedTooRecent?: boolean; wErrShown?: boolean; wErr?: string; wClick?: number; bootConsoleErr?: string[] }
     // —— I5-QA 独立探针的断言输入 ——
     const QE = (R.lib_QEdge ?? {}) as Record<string, { err: string; ver: string | null }>
     const QC = (R.lib_QClean ?? {}) as {
@@ -528,9 +544,8 @@ export async function runSmokeWelcome(win: BrowserWindow): Promise<void> {
       qaErrTextAfterClose?: string
     }
     const QBR = (R.lib_QBootRev ?? {}) as {
-      qaBootRevSet?: string
       qaFailOpen?: string | null
-      qaBootAfterFail?: string
+      qaStillWelcome?: boolean
     }
     /** 人话判据：含中文、且不含裸错误码（ERR_XXX）—— 直接对应「用户看到的是中文提示而不是裸错误码」 */
     const isHuman = (s?: string): boolean => !!s && /[\u4e00-\u9fff]/.test(s) && !/ERR_[A-Z]/.test(s)
@@ -587,9 +602,11 @@ export async function runSmokeWelcome(win: BrowserWindow): Promise<void> {
       // D 渲染层两个入口都必须给人话
       'I5-D TitleBar 入口：切到太新的库显示中文人话': TB.inLibView === true && TB.menuOpen === true && TB.clickedTooInMenu === true && TB.tbErrShown === true && isHuman(TB.tbErr),
       'I5-D Welcome 入口：打开太新的库显示中文人话': WL.clickedTooRecent === true && WL.wErrShown === true && (WL.wClick ?? 0) >= 1 && isHuman(WL.wErr),
-      // E 启动路径：最近库是「太新」的库 → 优雅退回欢迎页、给人话、无未捕获异常
-      'I5-E 最近库太新 → 落到欢迎页且未开库': WL.eWelcome === true && WL.eInfoNull === true,
-      'I5-E 欢迎页给出中文人话(非白屏/裸错误码)': WL.eErrShown === true && isHuman(WL.eBootErr),
+      // E 启动路径（v0.1.23 契约）：**不再自动打开最近库** ——
+      // 即使最近库首位是「太新的库」，启动也只停在欢迎页，不去碰它、更不先弹一条错误。
+      'I5-E 启动不自动恢复：落到欢迎页且未开库': WL.eWelcome === true && WL.eInfoNull === true,
+      'I5-E 欢迎页列出全部最近库（用户要的「下方可选」）': (WL.eRecentCount ?? 0) >= 3,
+      'I5-E 用户没点任何东西之前不弹错误': (WL.eErrTextAtBoot ?? '') === '',
       'I5-E 启动期间无未捕获异常': (WL.bootConsoleErr ?? []).length === 0,
 
       // —————————————— I5-QA 独立探针（QA 自写，口径独立于工程师 A~E）——————————————
@@ -614,24 +631,16 @@ export async function runSmokeWelcome(win: BrowserWindow): Promise<void> {
         QC.qaRejIpc?.error === 'ERR_LIBRARY_TOO_NEW' &&
         QC.qaWatchStillGood === true &&
         QC.qaCurStillGood === true,
-      // bootError 生命周期探针的**正对照**：证明「启动失败后打开正常库」这条路径真的走通了
-      // （qaInfoAfterOpen == 正常库路径）。bootError 是否被清掉单独记录在 R.lib_QBoot，供报告核查。
-      'I5-QA-D bootError 探针正对照：启动失败后成功打开正常库（info 指向该库）':
+      // 欢迎页 ↔ 库视图 的往返：从欢迎页打开正常库能进、关库能回欢迎页且不残留错误文案
+      'I5-QA-D 从欢迎页打开正常库能进库（info 指向该库）':
         QB.qaOpenGood === null && QB.qaInfoAfterOpen === pGood,
-      // —————————————— F2 bootError 的「清理」环 ——————————————
-      // 前置（G11 显式前置）：探针起点 bootError 必须**确实是**启动失败那条（非空），
-      // 否则「打开后变空」会在「本来就空」的情况下恒真 → 空转假绿。
-      'F2 前置：探针起点 bootError 确为启动失败的原因（否则「被清空」是空转断言）':
-        QB.qaBootBefore === 'ERR_LIBRARY_TOO_NEW',
-      'F2 成功打开正常库后 bootError 被清空（不再残留启动失败的原因）':
-        QB.qaBootAfterOpen === '',
-      'F2 关闭库回到欢迎页后 .w-err 不再显示陈旧的启动失败文案':
+      'I5-QA-D 关库后回到欢迎页且不残留错误文案':
         QB.qaWelcomeAgain === true && QB.qaErrTextAfterClose === '',
-      // —— F2 反向：失败的开库不得清空 bootError ——
-      // 前置：openLibrary(不存在的库) 必须**真的失败**（qaFailOpen 非空），否则「bootError 仍在」
-      // 会在「压根没打开过」的情况下恒真（空转）。两项都要满足。
-      'F2 反向：打开**失败**的库不得清空 bootError（否则启动失败提示会被一次失败的开库顺手清掉）':
-        QBR.qaFailOpen != null && QBR.qaFailOpen !== '' && QBR.qaBootAfterFail === QBR.qaBootRevSet
+      // —— F2：点「最近打开」里一个已不存在的库 → 必须失败并留在欢迎页（不许白屏/卡死）——
+      // 旧实现在启动时替用户开这个库，把错误报在启动路径上；现在改为「用户点了才报」，口径更诚实。
+      // 前置（G11）：openLibrary(不存在的库) 必须**真的失败**，否则「仍在欢迎页」是空转。
+      'F2 打开不存在的库必须报错（前置）': QBR.qaFailOpen != null && QBR.qaFailOpen !== '',
+      'F2 打开失败后仍停在欢迎页（不白屏、不卡在加载态）': QBR.qaStillWelcome === true
     }
 
     R.checks = checks
