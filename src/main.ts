@@ -16,3 +16,33 @@ import { applyThemeToDocument, readThemeHint } from './utils/theme'
 applyThemeToDocument(readThemeHint())
 
 createApp(App).use(createPinia()).mount('#app')
+
+// 里程碑：Vue 真的把 `#app` 里的骨架替换掉的那一刻（`--startup-trace` 会把它和主进程的
+// window-created / ready-to-show / show-once 排在同一根时间线上，用来区分
+// 「窗口先出现、内容后到」还是「内容到了、窗口没显示」）。
+try {
+  console.log('[boot] vue-mounted t=' + Math.round(performance.now()) + 'ms')
+  requestAnimationFrame(() => {
+    try {
+      const paints = performance
+        .getEntriesByType('paint')
+        .map((e) => `${e.name}=${Math.round(e.startTime)}`)
+        .join(' ')
+      const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
+      console.log(
+        '[boot] first-rAF t=' +
+          Math.round(performance.now()) +
+          'ms paints=[' +
+          paints +
+          ']' +
+          (nav
+            ? ` dcl=${Math.round(nav.domContentLoadedEventEnd)} load=${Math.round(nav.loadEventEnd)}`
+            : '')
+      )
+    } catch {
+      /* ignore */
+    }
+  })
+} catch {
+  /* ignore */
+}

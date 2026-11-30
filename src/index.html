@@ -41,13 +41,32 @@
     />
     <title>Stash · 素材库</title>
     <script>
-      // 首帧主题：与 src/utils/theme.ts 的 readThemeHint 同键同口径。
-      // 必须写在这里（CSS 之前）—— 否则浅色用户会先看到一帧深色再切过去。
+      // 首帧主题：**主进程下发的 `?theme=` 优先**，其次才是本地提示。
+      //
+      // 为什么要下发：`localStorage['stash.themeHint']` 只是「上一次渲染层记住的值」，
+      // 而真相是主进程的 config.json。两者分叉（换机器、清过数据、dev 与打包是两个 origin、
+      // 系统深色但用户选了浅色）时，骨架会用错的配色 —— 典型表现就是窗口底色是浅米、
+      // 骨架却是一整块深黑，用户描述成「弹了个黑框」。
       try {
+        var fromMain = null
+        try {
+          fromMain = new URLSearchParams(location.search).get('theme')
+        } catch (e) {
+          /* 老 Chromium / 异常环境：忽略 */
+        }
         var hint = localStorage.getItem('stash.themeHint')
         var light =
-          hint === 'light' || (hint !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches)
+          fromMain === 'light'
+            ? true
+            : fromMain === 'dark'
+              ? false
+              : hint === 'light' || (hint !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches)
         if (light) document.documentElement.setAttribute('data-theme', 'light')
+        try {
+          console.log('[splash] theme-src=' + (fromMain || 'hint') + ' theme=' + (light ? 'light' : 'dark'))
+        } catch (e2) {
+          /* ignore */
+        }
       } catch (e) {
         /* 隐私模式 / localStorage 被禁：按深色走，和 :root 的默认一致 */
       }
@@ -179,25 +198,39 @@
     <script type="module" src="/main.ts"></script>
     <script>
       /*
-       * 骨架已经画到屏幕上了 → 通知主进程「可以显示窗口了」。
+       * 骨架里程碑（只打 console，**不再改标题**）。
        *
-       * 为什么不用 did-finish-load：那只表示资源加载完，不代表第一帧已经提交给合成器。
-       * 窗口 show 早了，用户看到的是窗口底色（浅米/深黑）——就是「黑框」。
+       * 为什么把原来的 `document.title = 'stash-ready'` 删掉：它曾被当成「骨架已上屏」的
+       * 信号去驱动主进程 `show()`，而实测它只证明「DOM 解析完了」：
        *
-       * 为什么标题而不是 IPC：这个脚本在主进程的页面里跑，拿不到 preload 的能力；
-       * `page-title-updated` 是主进程能直接听到的最轻的信号。
+       *     84ms parsed（骨架进 DOM）  170ms title-set  **364ms ready-to-show（首帧才提交）**
        *
-       * 两条都挂：隐藏窗口（show:false）时 rAF 可能被节流，定时器兜一条。
+       * 按 title 显示窗口 = 窗口里先空 ~140ms（冷启动可达数秒）—— 就是用户说的「黑框」。
+       * 现在主进程只等 `ready-to-show`（见 main.ts 的注释），这个信号没有存在理由了；
+       * 它还顺带把任务栏 / Alt-Tab 的窗口标题改成了「stash-ready」，本身就是个 bug。
        */
       (function () {
-        var markReady = function () {
-          if (document.title !== 'stash-ready') document.title = 'stash-ready'
+        var t = function (tag) {
+          try {
+            console.log('[splash] ' + tag + ' t=' + Math.round(performance.now()) + 'ms')
+          } catch (e) {
+            /* ignore */
+          }
         }
+        t('parsed')
+        // 这两条只是里程碑：隐藏窗口里 rAF 会被节流（实测 parsed 87ms → raf1 316ms），
+        // 所以**绝不能**再拿 rAF 当「已绘制」的判据。
         requestAnimationFrame(function () {
-          requestAnimationFrame(markReady)
+          t('raf1')
+          requestAnimationFrame(function () {
+            t('raf2')
+          })
         })
-        setTimeout(markReady, 80)
+        setTimeout(function () {
+          t('timer80')
+        }, 80)
       })()
+    </script>
     </script>
   </body>
 </html>

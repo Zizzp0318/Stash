@@ -1,7 +1,7 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, shell, Tray, Menu, nativeImage, nativeTheme } from 'electron'
 import { spawn } from 'child_process'
 import { join, dirname } from 'path'
-import { existsSync, readFileSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, unlinkSync } from 'fs'
+import { existsSync, readFileSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, unlinkSync, appendFileSync } from 'fs'
 import { tmpdir } from 'os'
 import * as librarySvc from './services/library'
 import * as assetsSvc from './services/assets'
@@ -262,6 +262,41 @@ const isSmokeRun = process.argv.some((a) => a.startsWith('--smoke-'))
 let smokePingDelayMs = 0
 if (isSmokeRun) app.commandLine.appendSwitch('disable-gpu-sandbox')
 
+// ==================== 启动时间线探针（`--startup-trace`） ====================
+//
+// 为什么要有它：用户报「重启电脑后第一次打开要等很久，然后先弹一个黑框，骨架才出来」。
+// 这类问题光看代码只能猜，而候选原因彼此差别很大、修法完全不同：
+//   · Chromium 对**隐藏窗口**的 rAF / 合成节流（`show:false` 下首帧可能一直不提交）
+//   · `ready-to-show` 迟到（冷启动 GPU 未热）
+//   · exe / asar 被 Windows Defender 首扫（几十秒级，且完全在应用之外）
+//   · GPU 进程冷启动崩溃 → `--gpu-fallback` 自救重启（用户感知就是「等很久」）
+// 把每个阶段的时间戳落成一行行文件，谁慢一眼就看出来；出问题时也能直接让用户跑一次发日志。
+//
+// 用法：`Stash.exe --startup-trace` → `%TEMP%\stash-startup-<pid>.log`
+// 计时基准是**主进程模块求值时刻**，同时记下 `process.uptime()`（含 Electron 初始化那一段）。
+const STARTUP_TRACE = process.argv.includes('--startup-trace')
+const startupT0 = Date.now()
+let startupTraceFile = ''
+/**
+ * 启动里程碑的内存副本（最多 80 行）。
+ *
+ * 为什么无条件收集：慢启动时要能自证「慢在哪」，而用户不会为了报 bug 先加参数重跑。
+ * 收集成本是几条字符串；只有**真的慢**（> 2s）或显式开了 `--startup-trace` 才落盘。
+ */
+const startupLines: string[] = []
+function trace(tag: string, extra = ''): void {
+  const line = `${String(Date.now() - startupT0).padStart(6)}ms  ${tag}${extra ? '  ' + extra : ''}`
+  if (startupLines.length < 80) startupLines.push(line)
+  if (!STARTUP_TRACE) return
+  try {
+    if (!startupTraceFile) startupTraceFile = join(tmpdir(), `stash-startup-${process.pid}.log`)
+    appendFileSync(startupTraceFile, line + '\n')
+  } catch {
+    /* 探针绝不能影响启动本身 */
+  }
+}
+trace('module-eval', `uptime=${Math.round(process.uptime() * 1000)}ms argv=${process.argv.slice(1).join(' ') || '(none)'}`)
+
 // ── 数据目录：默认 `%APPDATA%\Stash`，**便携模式**下改到「程序目录旁的 data\」 ──
 //
 // 两条触发通道（任一成立即可）：
@@ -422,6 +457,26 @@ function bootstrap(): void {
   let win: BrowserWindow
 
   /**
+   * 把偏好里的三档（dark / light / system）解析成**确定的**一种。
+   *
+   * 两个消费方必须用同一份结论：
+   *   · 窗口底色（`windowBgColor`，OS 直接填的那块）；
+   *   · 首屏骨架的主题（经 `loadFile(..., { query })` 传给渲染层，见下面的注释）。
+   * 分两次各算一遍，迟早出现「窗口是浅色、骨架是深色」这种半黑半亮。
+   */
+  function resolvedTheme(): 'light' | 'dark' {
+    let theme: 'dark' | 'light' | 'system' = 'dark'
+    try {
+      theme = configSvc.getSettings().theme
+    } catch {
+      /* 配置还没就绪：回落深色（注释见 windowBgColor） */
+    }
+    if (theme === 'light') return 'light'
+    if (theme === 'system') return nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
+    return 'dark'
+  }
+
+  /**
    * 窗口底色 = 主题的「外壳色」（与渲染层的 `--bg-app` 同值）。
    *
    * 它什么时候会被看见：
@@ -435,21 +490,9 @@ function bootstrap(): void {
    *
    * 只在**创建时**取一次，刻意不做实时同步：主题变了重开窗口即可，为此在主进程与渲染层之间
    * 架一条实时同步通道属于过度设计（这条底色只影响上面那两个瞬间）。
-   *
-   * `system` 用 `nativeTheme.shouldUseDarkColors` 解析 —— 与渲染层
-   * `matchMedia('(prefers-color-scheme: light)')` 是同一个事实源，不会分叉。
-   * 配置读不出来（首启 / 文件损坏）就回落深色：那是 `:root` 的默认，也是既有观感。
    */
   function windowBgColor(): string {
-    let theme: 'dark' | 'light' | 'system' = 'dark'
-    try {
-      theme = configSvc.getSettings().theme
-    } catch {
-      /* 配置还没就绪：回落深色（注释见上） */
-    }
-    if (theme === 'light') return '#E8E4DC' // --bg-app（外壳色）：窗口最外圈就是它
-    if (theme === 'system') return nativeTheme.shouldUseDarkColors ? '#0D0D0E' : '#E8E4DC'
-    return '#0D0D0E'
+    return resolvedTheme() === 'light' ? '#E8E4DC' : '#0D0D0E'
   }
 
   function createWindow(): BrowserWindow {
@@ -483,15 +526,42 @@ function bootstrap(): void {
       }
     })
 
+    // ---- 探针：把加载/绘制/显示的关键事件按时间戳落盘（见 --startup-trace 的说明）----
+    trace('window-created', `bg=${windowBgColor()} opacity=${isSmokeRun ? 1 : 0} show=false`)
+    w.webContents.on('did-start-loading', () => trace('did-start-loading'))
+    w.webContents.on('dom-ready', () => trace('dom-ready'))
+    w.webContents.on('did-finish-load', () => trace('did-finish-load'))
+    w.once('ready-to-show', () => trace('ready-to-show'))
+    w.once('show', () => trace('window-show-event'))
+    if (STARTUP_TRACE) {
+      // 渲染层的 console 全量转发进时间线（index.html 的骨架里程碑就打在这里）
+      w.webContents.on('console-message', (_e, _lvl, message) => trace('[renderer]', message))
+      w.webContents.on('render-process-gone', (_e, d) => trace('render-process-gone', JSON.stringify(d)))
+    }
+
     /*
-     * 窗口显示时机：等**首帧画好**再出现，而不是 ready-to-show 一到就 show。
+     * 窗口显示时机（v0.1.23 按 `--startup-trace` 实测重写）。
      *
-     * 冷启动（Windows 刚开机、GPU 还没热）时 ready-to-show 可能只画出了底色，
-     * 窗口一出现就是一块深色空框，几十~几百毫秒后 index.html 的骨架才画上来 ——
-     * 用户看到的是「点了图标，先弹个黑框，过一会儿才有加载动画」。
+     * **原来的做法是错的**，实测证据（本机开发构建，`--startup-trace`）：
      *
-     * did-finish-load 时 index.html 的静态骨架（logo + 进度条）已经解析并上屏，
-     * 这时候再 show，窗口一出现就是「正在加载」，没有黑框期。
+     *     84ms   [renderer] [splash] parsed        ← 骨架进了 DOM（但没上屏）
+     *    170ms   [renderer] [splash] title-set     ← 只有「DOM 解析完」这一个事实
+     *    226ms   page-title stash-ready → show()   ← 窗口在这一刻出现
+     *    325ms   [renderer] [splash] raf1          ← 隐藏窗口的 rAF 被节流，迟到 240ms
+     *    364ms   ready-to-show                     ← **首帧到这里才真正提交**
+     *
+     * 也就是说：`title` 信号只证明「骨架已在 DOM 里」，**不证明它上屏了**；
+     * 窗口比首帧早 ~140ms 出现 —— 那 140ms 里玩家看到的是窗口底色（深色主题就是一块黑）。
+     * 冷启动（刚开机、Defender 在扫 exe/asar、GPU 未热）时这段会被拉长到**几秒**，
+     * 用户看到的就是「点了图标，等很久，然后先弹一个黑框，过一会儿才有骨架」。
+     *
+     * 现在的规则（三条并列，取最早成立的那条）：
+     *   ① 主路径：`ready-to-show` —— Electron 对它的定义就是「首帧已经渲染」，**纯隐藏窗口也会触发**
+     *      （实测 364ms 就到，不需要先 show；旧代码在这里又多等 600ms，纯属浪费）；
+     *   ② 兜底：`did-finish-load` 之后再等 1500ms —— 某些环境（远程桌面 / 合成器异常）压根不
+     *      发 `ready-to-show`，不能让窗口永远不出现；
+     *   ③ 硬超时 3s —— `loadFile` 本身失败（产物缺失/被杀软拦）时的最后逃生口。
+     * `title` 从此只作为**诊断信号**（`--startup-trace` 里能看到），不再决定什么时候显示窗口。
      *
      * ⚠️ 冒烟必须走老路径（ready-to-show 立即 show）：隐藏窗口会让 Chromium 节流渲染，
      * 冒烟里的滚动/截图会等不到（实测 scrollPos 直接超时 8s、capturePage 报 UnknownVizError）。
@@ -500,10 +570,37 @@ function bootstrap(): void {
       w.once('ready-to-show', () => w.show())
     } else {
       let winShown = false
-      const showOnce = (): void => {
+      const showOnce = (reason: string): void => {
         if (winShown || w.isDestroyed()) return
         winShown = true
+        trace('show-once', `reason=${reason}`)
         w.show()
+        /*
+         * 慢启动自留证据：从**进程启动**到窗口显示超过 2s 就落一份时间线到 `%TEMP%`。
+         *
+         * 为什么要有：用户报「重启后第一次打开等很久」时，我们看不到他那台机器上
+         * Electron 初始化 / Defender 扫 exe / GPU 冷启各占多少 —— 那一段全在 `module-eval`
+         * 之前，只有 `uptime` 量得到。留一份文件，下次他说「慢」就能直接看。
+         * 正常启动（< 2s）零 IO、零文件。
+         */
+        const totalMs = Math.round(process.uptime() * 1000)
+        // 只在**真的慢**时额外落一份汇总；--startup-trace 的增量文件本身已经完整，别重写两遍
+        if (totalMs > 2000) {
+          try {
+            const f = join(tmpdir(), `stash-startup-${totalMs > 2000 ? 'slow-' : ''}${Date.now()}.log`)
+            appendFileSync(
+              f,
+              `# 进程启动 → 窗口显示：${totalMs}ms（含 Electron 初始化）\n` +
+                `# pid=${process.pid} electron=${process.versions.electron} packaged=${app.isPackaged} ` +
+                `reason=${reason}\n` +
+                startupLines.join('\n') +
+                '\n'
+            )
+            console.log('[startup] 慢启动时间线已写入 ' + f)
+          } catch {
+            /* 写日志失败不能影响启动 */
+          }
+        }
         // 淡入：8 步 × 22ms ≈ 180ms。setOpacity 在个别环境（远程桌面/无合成器）无效，
         // 所以还有一条 300ms 的兜底直接置 1 —— 最坏情况是「直接出现」，不会永久透明。
         let step = 0
@@ -531,16 +628,14 @@ function bootstrap(): void {
           }
         }, 300)
       }
-      /*
-       * 主路径：渲染层在骨架真正绘制完成后把标题改成 `stash-ready`（见 src/index.html）。
-       * 这样窗口出现的那一刻屏幕上已经有内容 —— 不是「先空一会儿再画」。
-       */
-      w.webContents.on('page-title-updated', (_e, title) => {
-        if (title === 'stash-ready') showOnce()
-      })
-      // 兜底：ready-to-show 之后再等 600ms（标题信号没到也要出窗口）、3s 硬超时
-      w.once('ready-to-show', () => setTimeout(showOnce, 600))
-      setTimeout(showOnce, 3000)
+      // title 只进时间线：它证明的是「DOM 里有骨架」，不是「骨架上屏了」（见上面的实测）
+      w.webContents.on('page-title-updated', (_e, title) => trace('page-title', title))
+      // ① 主路径：首帧已提交
+      w.once('ready-to-show', () => showOnce('ready-to-show'))
+      // ② 兜底：不发 ready-to-show 的环境（远程桌面/合成器异常）
+      w.webContents.once('did-finish-load', () => setTimeout(() => showOnce('did-finish-load+1500ms'), 1500))
+      // ③ 硬超时：加载本身出问题
+      setTimeout(() => showOnce('hard-timeout-3s'), 3000)
     }
 
     // 把文件拖进窗口时，Chromium 默认会「导航到该文件」——整个应用会被替换成一张图片。
@@ -636,11 +731,22 @@ function bootstrap(): void {
       })
     }
 
+    /*
+     * 把主题**从主进程单向下发**给首屏骨架（`?theme=light|dark`）。
+     *
+     * 为什么不能让 index.html 自己猜：它现在靠 `localStorage['stash.themeHint']` +
+     * `matchMedia`，而真相在 `config.json`。两者分叉的场合是真实存在的 ——
+     * 换机器后 localStorage 是空的、系统是深色而用户选的是浅色、`file://` 与 dev 的
+     * `http://` 是两个 origin（各有一份 localStorage）。分叉的表现就是：
+     * **窗口底色是浅米（config=light），骨架却是深黑（hint 缺失+系统深色）** ——
+     * 用户看到的就是「一块黑」。下发了就没有第二种可能。
+     */
+    const theme = resolvedTheme()
     const devUrl = process.env['ELECTRON_RENDERER_URL']
     if (devUrl) {
-      w.loadURL(devUrl)
+      w.loadURL(`${devUrl}${devUrl.includes('?') ? '&' : '?'}theme=${theme}`)
     } else {
-      w.loadFile(join(__dirname, '../renderer/index.html'))
+      w.loadFile(join(__dirname, '../renderer/index.html'), { query: { theme } })
     }
 
     return w
