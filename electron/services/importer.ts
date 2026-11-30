@@ -287,10 +287,67 @@ function runImport(opts: RunImportOptions): { importId: number } {
   const dedupe = getSettings().importing.dedupe
 
   /**
+   * **库身份守卫**：本次导入只许往「入队时捕获的那个库」里写。
+   *
+   * 为什么必须有（P1，真机实测过污染）：`db` / `libPath` 在 `runImport` 的**同步段**捕获，
+   * 而主体挂在 `importChain` 上排队、循环里每 20 个文件还会让位 —— 这中间用户完全来得及切库。
+   * 一旦发生，`db` 指向的是**已 close 的旧库**，而代码里但凡走 `requireCurrent()` 的地方
+   * （`mkdirRel` → 建 folders 行 + 物理 mkdir、`relPathTaken` …）写的却是**新库**：
+   *
+   *   · 落点 `folderId === null` 时第一件事就是 `mkdirRel('未分类')` → 新库凭空多出一个
+   *     「未分类」文件夹（folders 行 + 磁盘空目录），用户没建过它；
+   *   · 文件夹导入时每个非空 `relDir` 还会再往新库建一层同名目录（`resolveDir` → `mkdirRel`）；
+   *   · 逐文件 INSERT 打在已关闭的旧连接上 → 报「statement has been finalized / database is not open」
+   *     这类裸 SQL 错，用户只看到「导入失败」而不知道是切库造成的；
+   *   · 若切库恰好落在 `copyFileSync` 与 `BEGIN` 之间（微秒级窗口），旧库目录会留下一份
+   *     **没有索引行的孤儿文件**；`mode === 'move'` 时源文件已被搬走，伤害更实。
+   *
+   * 实测基线（`--smoke-m1` 第 8 段，2026-11-30，改前）：切库后 B 库 `folders` 从 0 变 1。
+   *
+   * ⚠️ **绝不允许**改成「在 runBody 里重新 `requireCurrent()` 然后接着跑」—— 那是把用户
+   * 没授权的导入**静默改道**到新库，比中止更糟。中止是唯一诚实的处理：已经提交的前缀留在
+   * 原库（一致、可继续使用），剩下的明确告诉用户「库被切了，请回原库重新导入」。
+   *
+   * 抛出的错误码由渲染层 `importFailedText` 翻成人话（`ERR_LIBRARY_CHANGED`），
+   * 并走 `importChain` 的顶层 catch → `import:done`（`path: '*'` 哨兵），浮层能正常收尾。
+   */
+  const assertSameLibrary = (): void => {
+    let same = false
+    try {
+      // 库被关掉时 requireCurrent() 抛 ERR_NO_LIBRARY —— 对本守卫而言与「换了库」等价
+      same = requireCurrent().db === db
+    } catch {
+      same = false
+    }
+    if (!same) throw new Error('ERR_LIBRARY_CHANGED')
+  }
+
+  /**
+   * **部分计数快照**：中止（跨库 / 任何顶层异常）时 `import:done` 必须报真实前缀。
+   *
+   * 为什么不能直接写 0：循环里每 `YIELD_EVERY` 个文件提交一次，中止时库里**确实**已经有
+   * 前 N 个了（且它们与磁盘文件一一对应、可正常使用）。上报 `added: 0` 会让用户和冒烟都
+   * 以为「一个都没进去」→ 他会整批重导（`uniqueName` 一路加 ` (1)` 生成重复素材），
+   * 而验收时「结果里的 added」与「库里真实新增行数」对不上，等于结果字段不可信。
+   *
+   * 更新点放在循环 `finally` 的 `done++` 之后（与进度计数同处），跳过/重复/失败三种分支全覆盖。
+   */
+  const counts = { added: 0, skipped: 0, renamed: 0 }
+
+  /**
    * 一次导入的**主体**。同步段只做 `importId` 分配与 `requireCurrent()`（见 `importChain`），
    * 主体本身挂到串行队列尾巴上起跑 —— 这样 `runImport` 仍然立刻返回 `{ importId }`。
    */
   const runBody = async (): Promise<void> => {
+    /*
+     * 入口守卫。**必须是第一句**，理由有二：
+     *  1. `opts.collect()` 对文件夹导入是**同步递归扫描**（上千目录数百 ms ~ 数秒），
+     *     为一个注定要中止的导入先把磁盘扫一遍纯属浪费；
+     *  2. 紧跟着的落点解析（`mkdirRel('未分类')`）与 `base.dest` 计算是**污染发生地**
+     *     —— 它们一个写新库、一个指向旧库路径，错位即产生幽灵目录。
+     */
+    assertSameLibrary()
+
     // 条目（文件夹导入时含递归扫描）在异步块里取得，不卡 IPC 返回
     const { entries, skipped: preSkipped } = opts.collect()
     const total = entries.length
@@ -350,6 +407,8 @@ function runImport(opts: RunImportOptions): { importId: number } {
 
 
     let done = 0, added = 0, skipped = preSkipped, renamed = 0
+    // 扫描阶段已确定的跳过数先落进快照：即使第一轮就中止，`skipped` 也不该报 0
+    counts.skipped = skipped
     const failed: ImportFailItem[] = []
     /**
      * 单个事务**最多**攒这么多条再提交。
@@ -526,6 +585,10 @@ function runImport(opts: RunImportOptions): { importId: number } {
          * 永远不触发，只能靠 `import:done` 硬关浮层。
          */
         done++
+        // 结果快照（见 `counts` 的注释）：中止时 `import:done` 报的就是这一份，必须每轮同步
+        counts.added = added
+        counts.skipped = skipped
+        counts.renamed = renamed
         if (done % 50 === 0 || done === total) {
           opts.onProgress?.({ importId, done, total })
           BrowserWindow.getAllWindows()[0]?.webContents.send('import:progress', { importId, done, total })
@@ -556,6 +619,18 @@ function runImport(opts: RunImportOptions): { importId: number } {
           commitBatch()
           await yieldToLoop()
           lastYield = Date.now()
+          /*
+           * 让位窗口就是「用户能点开库菜单」的唯一机会 —— 回来了先核一次库还是不是同一个。
+           *
+           * 此刻事务**一定**是关的（`commitBatch()` 成功与失败两条路径都置 `inTx = false`），
+           * 所以这里抛出只会留下一个「已提交的前缀」：索引行与磁盘文件一一对应，
+           * 用户回到原库看到的就是已导入的那几十上百个，不会有半截事务或孤儿拷贝。
+           *
+           * 为什么必须抛而不能 `break`：`break` 会走出循环、`commitBatch()` 收尾、然后
+           * 照常发一条 `added: N` 的 `import:done` —— 用户看到「导入成功」，实际只导了一半。
+           * 抛出去才走得到顶层 catch，把「中止」这件事如实报到界面上。
+           */
+          assertSameLibrary()
         }
       }
     }
@@ -588,12 +663,16 @@ function runImport(opts: RunImportOptions): { importId: number } {
      *
      * 形状与成功分支严格对齐：先回调（给冒烟/内部调用方），再广播（给渲染层）。
      * 回调自己抛错不能把广播一起带走，所以单独 try。
+     *
+     * ⚠️ 计数取 `counts` 快照，**不能写 0**：中止时库里已经有前 N 个（跨库中止就是这条路径），
+     * 报 0 会让用户整批重导、生成一堆 `名字 (1).ext` 重复素材，也让「结果 added」失去可信度。
+     * 失败清单仍只放一条 `path: '*'` 的整体哨兵 —— 前缀里的逐文件失败在这里已无意义。
      */
     const result: ImportResult = {
       importId,
-      added: 0,
-      skipped: 0,
-      renamed: 0,
+      added: counts.added,
+      skipped: counts.skipped,
+      renamed: counts.renamed,
       failed: [{ path: '*', error: String((e as Error)?.message ?? e) }]
     }
     try {

@@ -100,7 +100,13 @@ export interface ImportFailedItem {
 const IMPORT_ERR_TEXT: Record<string, string> = {
   ERR_FOLDER_NOT_FOUND: '目标文件夹已不存在（可能被删除或移动过）',
   ERR_NO_LIBRARY: '当前没有打开的素材库',
-  ERR_LIBRARY_TOO_NEW: '该库由更新版本的 Stash 创建，请先升级软件'
+  ERR_LIBRARY_TOO_NEW: '该库由更新版本的 Stash 创建，请先升级软件',
+  /*
+   * 导入在飞 / 排队期间用户切了库：importer 主动中止（`assertSameLibrary`），
+   * 已提交的部分留在原库、是完整的。这句要同时说清「发生了什么」和「怎么办」——
+   * 只说「库已切换」用户会以为数据没了，只说「重新导入」他不知道回哪个库。
+   */
+  ERR_LIBRARY_CHANGED: '导入期间素材库被切换了，已中止；已导入的部分留在原库，请回到原库重新导入剩下的'
 }
 
 function importErrText(code: string): string {
