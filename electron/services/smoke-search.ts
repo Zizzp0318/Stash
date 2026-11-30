@@ -665,6 +665,112 @@ export async function runSmokeSearch(win: BrowserWindow): Promise<void> {
       cards?: number
     } | undefined
 
+    // ==================== I. `imported_at` 排序索引（v2.16） ====================
+    //
+    // 背景：`listAssets` 的默认排序就是 `ORDER BY a.imported_at DESC`（见 assets.ts 的 sortCol 兜底），
+    // 而 v0.1.21 之前 `assets` 表**没有这个索引** —— 10 万条实测 64ms/次，计划是
+    // `SCAN a | USE TEMP B-TREE FOR ORDER BY`（每翻一页重排整表）；加索引后 0.29ms（220×）。
+    //
+    // 判据分三层，刻意避开「绝对耗时阈值」那种本机不灵敏的断言（§11.2 的教训）：
+    //   ① 计划层：EXPLAIN QUERY PLAN 必须命中索引，且**不能**出现 TEMP B-TREE FOR ORDER BY；
+    //   ② 反证层：DROP INDEX 之后计划必须退回 TEMP B-TREE —— 证明 ① 量的是索引本身，不是运气；
+    //   ③ 比值层：同一份数据下 without/with 的中位耗时比 ≥ 5（同机同数据比值，抗机器性能差异）。
+    // 另附正确性：夹具用**互不相同**的 imported_at（同毫秒并列会让顺序变成随机的），
+    // 于是「取前 3 条」必须精确等于最大的那三个时间戳。
+    {
+      const db = D()
+      const folderRow = db.prepare('SELECT id FROM folders LIMIT 1').get() as { id: number } | undefined
+      const fid = folderRow?.id ?? 1
+      const BIG = 60_000
+      // 基址取「未来」，保证这批行排在真实夹具之前（否则前 3 条取到的是别的东西，断言会空转）
+      const base = Date.now() + 100_000_000
+      const ins = db.prepare(
+        `INSERT INTO assets(folder_id,name,rel_path,type,ext,size,content_hash,file_mtime,imported_at,missing)
+         VALUES(?,?,?,'text','txt',10,NULL,?,?,0)`
+      )
+      const tIns = Date.now()
+      db.exec('BEGIN')
+      for (let i = 0; i < BIG; i++) {
+        ins.run(fid, `perf_${i}.txt`, `perf/perf_${i}.txt`, base + i, base + i)
+      }
+      db.exec('COMMIT')
+      const insMs = Date.now() - tIns
+
+      const HOT = 'SELECT a.* FROM assets a ORDER BY a.imported_at DESC LIMIT 200 OFFSET 0'
+      const planOf = (sql: string): string =>
+        (db.prepare('EXPLAIN QUERY PLAN ' + sql).all() as Array<{ detail: string }>)
+          .map((r) => r.detail)
+          .join(' | ')
+      const medianMs = (runs: number): number => {
+        const xs: number[] = []
+        for (let i = 0; i < runs; i++) {
+          const t = performance.now()
+          listAssets({ limit: 200, offset: 0, sort: 'imported_at', order: 'desc' } as never)
+          xs.push(performance.now() - t)
+        }
+        xs.sort((x, y) => x - y)
+        return Math.round(xs[Math.floor(xs.length / 2)] * 100) / 100
+      }
+
+      const planHot = planOf(HOT)
+      const withIdx = medianMs(7)
+      const top3 = (listAssets({ limit: 3, sort: 'imported_at', order: 'desc' } as never).items as Array<{
+        id: number
+        imported_at: number
+      }>).map((r) => r.imported_at)
+
+      // 容错：库上原本没有这个索引时（= 本次改动之前的世界）DROP 会抛 —— 那正是我们要的「红基线」，
+      // 不该让异常把整段变成 error（那样就分辨不出「断言红」和「脚本炸」了）。
+      try { db.exec('DROP INDEX idx_assets_imported_at') } catch { /* 本来就没有 */ }
+      const planDropped = planOf(HOT)
+      const withoutIdx = medianMs(5)
+      // 还原索引：本段之后还有收尾逻辑，别让库停在少了索引的状态
+      db.exec('CREATE INDEX IF NOT EXISTS idx_assets_imported_at ON assets(imported_at)')
+
+      // ---- 「版本号不动」这条设计决定的实测（不能只靠注释推理）----
+      // 模拟一个 v0.1.21 建的库：同样的表、**没有**这个索引、meta.schema_version = '1'。
+      // 用新版本打开它，必须 ① 不报错 ② 自动长出索引 ③ 版本号**仍为 1**（不因索引而 +1）。
+      // 否则「为省一次索引而把用户的库升级成旧版本打不开」这个取舍就站不住。
+      const { openDatabase, SCHEMA_VERSION } = await import('./db')
+      const legacyDir = mkdtempSync(join(tmpdir(), 'stash-legacyidx-'))
+      let legacyIndexAfter = false
+      let legacyVersionAfter = ''
+      try {
+        const legacyFile = join(legacyDir, '.stash')
+        const seed = openDatabase(legacyFile)
+        seed.exec('DROP INDEX IF EXISTS idx_assets_imported_at')
+        seed.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','1')").run()
+        seed.close()
+        const reopened = openDatabase(legacyFile)
+        legacyIndexAfter =
+          (
+            reopened
+              .prepare("SELECT count(*) c FROM sqlite_master WHERE type='index' AND name='idx_assets_imported_at'")
+              .get() as { c: number }
+          ).c === 1
+        legacyVersionAfter = String(
+          (reopened.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }).value
+        )
+        reopened.close()
+      } finally {
+        rmSync(legacyDir, { recursive: true, force: true })
+      }
+
+      const ratio = withIdx > 0 ? Math.round((withoutIdx / withIdx) * 10) / 10 : 0
+      R.i_indexPerf = {
+        big: BIG, insMs, base, planHot, planDropped, withIdx, withoutIdx, ratio, top3,
+        legacyIndexAfter, legacyVersionAfter, schemaVersion: String(SCHEMA_VERSION)
+      }
+    }
+    /*
+     * ⚠️ 本行必须放在 I 段**之后**：先前它和其它 `const xxx = R.yyy as ...` 一起写在段前，
+     * 读到的是段前的 undefined —— 计划与比值都算对了，五条断言却全红（「读数早于写入」）。
+     */
+    const iPerf = R.i_indexPerf as {
+      big: number; insMs: number; base: number; planHot: string; planDropped: string
+      withIdx: number; withoutIdx: number; ratio: number; top3: number[]
+      legacyIndexAfter: boolean; legacyVersionAfter: string; schemaVersion: string
+    } | undefined
     R.checks = {
       // A 素材就位（11 个：8 图 + 1 视频 + 1 音频 + 1 文本）
       importedAll: a?.added === 11 && a?.rows === 11,
@@ -817,6 +923,18 @@ export async function runSmokeSearch(win: BrowserWindow): Promise<void> {
         iRace?.title === '交错B' && iRace?.active === iRace?.folderB &&
         iRace?.dataTotal === iRace?.countB,
 
+      // I 排序索引：计划命中 + 反证 + 比值 + 结果正确（见 I 段的说明）
+      importedAtIndexUsed: /USING INDEX idx_assets_imported_at/.test(iPerf?.planHot ?? ''),
+      importedAtIndexNoTempSort: !/TEMP B-TREE FOR ORDER BY/.test(iPerf?.planHot ?? ''),
+      importedAtIndexIsWhatMatters: /TEMP B-TREE FOR ORDER BY/.test(iPerf?.planDropped ?? ''),
+      importedAtIndexRatio: (iPerf?.ratio ?? 0) >= 5,
+      // 老库（无索引、version=1）用新版本打开：自动补索引、版本号不动 —— 这才是「不 +1」的收益来源
+      importedAtIndexBackfillsLegacy: iPerf?.legacyIndexAfter === true,
+      importedAtIndexKeepsVersion: iPerf?.legacyVersionAfter === iPerf?.schemaVersion,
+      importedAtIndexOrderCorrect: (iPerf?.top3 ?? []).length === 3 &&
+        iPerf?.top3[0] === (iPerf?.base ?? 0) + (iPerf?.big ?? 0) - 1 &&
+        iPerf?.top3[1] === (iPerf?.base ?? 0) + (iPerf?.big ?? 0) - 2 &&
+        iPerf?.top3[2] === (iPerf?.base ?? 0) + (iPerf?.big ?? 0) - 3,
       // 渲染层不应有 JS 报错（v-html / 正则构造出错都会在这里露出来）
       noJsErrors: jsErrors.length === 0
     }

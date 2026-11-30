@@ -56,6 +56,13 @@ export const SCHEMA_VERSION = 1
 /** `meta.schema_version` 的键名（只有这一份，别再各写一份字面量） */
 const SCHEMA_VERSION_KEY = 'schema_version'
 
+/**
+ * ⚠️ 本常量是**模板字符串**：里面的 SQL 注释中**不许出现反引号**。
+ *
+ * 这不是洁癖：反引号会把模板提前截断，而 esbuild 的报错行号指向的是「截断点下方几十行」
+ * （实测报的是第 110 行，真正的问题在第 79 行的注释里），排查时完全没有指向性。
+ * 想在 SQL 注释里引用标识符就写裸名字或用「」。
+ */
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 
@@ -105,6 +112,19 @@ CREATE INDEX IF NOT EXISTS idx_assets_rating ON assets(rating);
 CREATE INDEX IF NOT EXISTS idx_assets_folder ON assets(folder_id);
 CREATE INDEX IF NOT EXISTS idx_assets_name   ON assets(name);
 CREATE INDEX IF NOT EXISTS idx_assets_hash   ON assets(content_hash);
+-- 默认排序键：listAssets 的 sortCol 兜底就是 a.imported_at（见 assets.ts），
+-- 没有它时计划是「SCAN a + USE TEMP B-TREE FOR ORDER BY」—— 每翻一页都重排整表。
+-- 10 万条实测：64ms/次 → 0.29ms（220×；OFFSET 5000 也从 72ms → 0.32ms）。
+--
+-- ⚠️ 刻意不 +1 SCHEMA_VERSION（这条曾被写成「必须 +1」，读代码后推翻）：
+--   · openDatabase() 对**任何**库都无条件 db.exec(SCHEMA)，且 DDL 全是 IF NOT EXISTS
+--     → 老库下次打开自动长出这个索引，不需要迁移步骤；
+--   · 版本号的含义是「这份库有没有我读不懂的**语义**」（§4.3），而索引既不改变语义、
+--     老代码也完全能读能写 —— 为它 +1 会让 v0.1.21 及更早的版本对这份库直接抛
+--     ERR_LIBRARY_TOO_NEW（用户换机器/回滚就等于打不开自己的库），代价全在用户身上、收益为零；
+--   · 反过来说：只有「老代码会读错 / 写坏」的结构变更才配 +1 并进 migrate() 阶梯。
+-- 建索引本身的成本：10 万条 25ms（一次性，发生在老库首次打开时；新库随建表一起建）。
+CREATE INDEX IF NOT EXISTS idx_assets_imported_at ON assets(imported_at);
 
 CREATE TABLE IF NOT EXISTS tags (
   id INTEGER PRIMARY KEY,
