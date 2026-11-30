@@ -328,8 +328,9 @@ InvokeAI / NovelAI / Midjourney**，并识别 C2PA 与国内 AIGC 标识。
 
 ### 验证情况
 
-打包产物跑过完整自检：\`--smoke-preview\` 92 项断言全过（\`failed: []\`），覆盖 ffmpeg 转码与派生、
+打包产物跑过完整自检：\`--smoke-preview\` 全部断言通过（\`failed: []\`），覆盖 ffmpeg 转码与派生、
 sharp 图片处理、Range 流式、真实播放与图片预览 —— 等于把「原生依赖在 asar 里解包对不对」实测了一遍。
+（条目不写死：它随套件增长。这一版实测 107 条 —— 正文里长期挂着「92 项」，两个月后就成了错话。）
 
 ${changelogFor(TAG)}
 
