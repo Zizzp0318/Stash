@@ -33,9 +33,9 @@ import * as updateSvc from './services/update'
  * 注意**打包版仍会把这些 chunk 收进 asar**（刻意的：发行包要能跑冒烟），
  * 我们要的是「正常启动不解析它们」，不是「打包删掉它们」。
  */
-import { ensureThumb, ensureBatch, retestLegacyDims, migratePlaceholderThumbs, pausePumpAsync, resumePump, invalidateGridPresence, pumpState as thumbPumpState, SIZES, type ThumbSize } from './services/thumbs'
+import { ensureThumb, ensureBatch, retestLegacyDims, migratePlaceholderThumbs, pausePumpAsync, resumePump, invalidateGridPresence, clearThumbFailures, pumpState as thumbPumpState, SIZES, type ThumbSize } from './services/thumbs'
 import { pauseMetaPumpAsync, resumeMetaPump } from './services/genmeta'
-import { registerMediaHandleGuard, registerRenameIsolationGuard } from './services/handles'
+import { registerLibrarySwitchHook, registerMediaHandleGuard, registerRenameIsolationGuard } from './services/handles'
 import { isThumbHash } from './services/paths'
 
 /**
@@ -51,6 +51,18 @@ import { isThumbHash } from './services/paths'
  * 否则 `--smoke-folder` 那条端到端断言会因为「没人注册」而退化成空转（G11）。
  */
 registerMediaHandleGuard(previewSvc.mediaHandleGuard)
+
+/**
+ * 把「库身份变了」接到 `thumbs` 的失败黑名单上（依赖方向仍是 `library → handles ← thumbs`）。
+ *
+ * 背景：`failedThumbs` 是**进程级** `Set`，键 `id:size:hash`，而 id 只在某个库里才有意义 ——
+ * 切库之后旧库的失败记录会挡住新库里同 id 的素材。`thumbs.ts` 的注释一直写着
+ * 「清缓存/换库后重新给一次机会」，但**换库这一半从未接过线**（此前只有冒烟在手工调）。
+ *
+ * 为什么放在模块顶层：12 个冒烟走各自的 argv 分支，放 `bootstrap()` 里就只有正常启动
+ * 才接得上 —— `--smoke-usage` 的换库断言会退化成空转（G11）。
+ */
+registerLibrarySwitchHook(() => clearThumbFailures())
 
 /**
  * 把「缓存占用账本算完了」的通知口接到窗口上。

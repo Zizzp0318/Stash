@@ -9,6 +9,7 @@ import { uniqueName } from './naming'
 import {
   beginRenameIsolationTrail,
   clearMediaSuppression,
+  notifyLibrarySwitched,
   pauseIsolatedPumps,
   reconcileAfterWindow,
   releaseMediaUnderAsync,
@@ -58,6 +59,8 @@ function setCurrent(db: DB, path: string): void {
   if (current) closeCurrent()
   current = { db, path }
   addRecentLibrary(path)
+  // 库身份变了：通知进程级「按库才有意义」的缓存状态自行复位（见 handles 的说明）
+  notifyLibrarySwitched()
 }
 
 export function closeCurrent(): void {
@@ -69,6 +72,8 @@ export function closeCurrent(): void {
     }
     current = null
   }
+  // 关库同样算身份变化：此后没有「当前库」，旧的按库状态一律不再可信
+  notifyLibrarySwitched()
 }
 
 export function createLibrary({ name, parentDir }: { name: string; parentDir: string }): LibraryInfo {

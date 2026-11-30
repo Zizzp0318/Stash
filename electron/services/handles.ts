@@ -285,3 +285,45 @@ export function reconcileAfterWindow(libPath: string, db: DB): void {
   // `... is not a function` —— 那会把「改名已经成功」变成一个失败返回（实测：探针里就是这样）。
   iso?.reconcileAfterWindow?.(libPath, db)
 }
+
+// ==================== 「库身份变了」的通知口 ====================
+
+/**
+ * 库身份变化的订阅回调。**同步、无参、必须自己吞异常**（见 `notifyLibrarySwitched`）。
+ *
+ * 为什么需要这一层：`thumbs` 的失败黑名单（`failedThumbs`，键是 `${id}:${size}:${hash}`）
+ * 是**进程级**的模块状态，而这些 id 只在**某个库**里才有意义。切库之后旧库的失败记录
+ * 会挡住新库里同 id 的素材（内容相同才可能同 hash，但同 id+同 hash 的「复制粘贴副本」完全
+ * 可能出现在另一个库里）—— 而 `thumbs.ts` 的注释早就承诺「换库后重新给一次机会」，
+ * 以前只有冒烟在调 `clearThumbFailures()`，产品路径一处都没接。
+ *
+ * 为什么不让 `library` 直接 import `thumbs`：`thumbs` import 了 `library`（取库路径），
+ * 反向 import 立刻成环（MEMORY.md I3）。所以还是这条老路：`library → handles ← thumbs`，
+ * 由 `main.ts` 在**模块顶层**接线（见那里的注释）。
+ */
+let onLibrarySwitched: (() => void) | null = null
+
+/** 由 `main.ts` 在模块顶层接入（幂等，可重复调用；传 null 可摘掉） */
+export function registerLibrarySwitchHook(fn: (() => void) | null): void {
+  onLibrarySwitched = fn
+}
+
+/** 当前是否已接上（冒烟用来判别「真的接线了」而不是空转） */
+export function hasLibrarySwitchHook(): boolean {
+  return onLibrarySwitched !== null
+}
+
+/**
+ * 广播「库身份变了」（开/建/关都算）。
+ *
+ * ⚠️ **永不抛出**：它被 `library.setCurrent` / `closeCurrent` 调用，而这两处是开库/关库
+ * 的必经路径 —— 回调里任何异常都不能把「库已经打开了」变成一次失败返回。
+ * 没人注册时是安全的空操作（脚本/冒烟单独 import `library` 也不会崩）。
+ */
+export function notifyLibrarySwitched(): void {
+  try {
+    onLibrarySwitched?.()
+  } catch {
+    /* 订阅方自己出错不影响库生命周期 */
+  }
+}

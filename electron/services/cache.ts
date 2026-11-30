@@ -15,6 +15,7 @@ import { readdir, stat } from 'fs/promises'
 import { basename, dirname, join } from 'path'
 import { requireCurrent } from './library'
 import { bumpThumbsBytes } from './usage'
+import { clearThumbFailures } from './thumbs'
 
 export type CacheKind = 'thumbs' | 'derived' | 'other'
 
@@ -241,5 +242,17 @@ export function clearCache(kind: CacheKind | 'all'): { removed: number; freed: n
   // 账本按**实际释放量**扣减（`freed` 是逐个文件的真实大小之和）。
   // 不置脏、不清零：清理完仍有派生预览/占位图留在 `.thumbs` 里，账要继续对得上。
   bumpThumbsBytes(-freed)
+  /*
+   * 清缓存 = 缓存内容不再可信，**同时**要把「生成失败」黑名单一起清掉。
+   *
+   * 为什么必须在这里做：`thumbs.failedThumbs` 是进程级的 `Set`（键 `id:size:hash`），
+   * 命中就跳过、不再尝试。用户点「清理缓存」的语义是「重来一次」，但以前只有冒烟在调
+   * `clearThumbFailures()`，产品路径一处都没接 —— 结果是一张曾经失败过的素材，
+   * 清完缓存也永远不会重建（`--smoke-usage` 的 U6 注释承诺过，行为对不上）。
+   *
+   * 为什么清 `derived` 也清：失败的 key 只按尺寸区分 grid/detail，但用户点清理时
+   * 期待的是「这些缓存都重来」；多清一次黑名单的代价只是几张图重试一回。
+   */
+  clearThumbFailures()
   return { removed, freed }
 }

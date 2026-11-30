@@ -28,6 +28,7 @@ import {
   recountThumbsBytesAsync, THUMBS_BYTES_KEY
 } from './usage'
 import { unwatchLibrary } from './watcher'
+import { hasLibrarySwitchHook } from './handles'
 
 const N = 3000
 const FILE_BYTES = 1024
@@ -42,28 +43,48 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-/** 独立口径：自己遍历 `.thumbs` 两层（不 import 产线实现） */
+/**
+ * 独立口径：自己遍历 `.thumbs`（根目录散文件 **+** 一层 hash 目录），不 import 产线实现。
+ *
+ * ⚠️ 根目录这一层必须算：`placeholder-*.webp` 与写一半的 `*.tmp` 就躺在那里，
+ * 早先两边都只走两层 → 账本系统性偏低，且「重算值 == 真值」这条断言**一起错、一起绿**
+ * （这正是 G11 说的那种自欺，所以 U2c 再用「差值」独立验一遍）。
+ */
 function trueThumbsBytes(root: string): number {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const fs = require('fs') as typeof import('fs')
   let total = 0
-  let hashes: string[] = []
+  let names: string[] = []
   try {
-    hashes = fs.readdirSync(root)
+    names = fs.readdirSync(root)
   } catch {
     return 0
   }
-  for (const h of hashes) {
-    const dir = join(root, h)
+  for (const n of names) {
+    const abs = join(root, n)
+    let isDir = false
+    try {
+      isDir = fs.statSync(abs).isDirectory()
+    } catch {
+      continue
+    }
+    if (!isDir) {
+      try {
+        total += fs.statSync(abs).size
+      } catch {
+        /* 并发写/删，跳过 */
+      }
+      continue
+    }
     let files: string[] = []
     try {
-      files = fs.readdirSync(dir)
+      files = fs.readdirSync(abs)
     } catch {
       continue
     }
     for (const f of files) {
       try {
-        total += fs.statSync(join(dir, f)).size
+        total += fs.statSync(join(abs, f)).size
       } catch {
         /* 并发写/删，跳过 */
       }
@@ -180,6 +201,34 @@ export async function runSmokeUsage(): Promise<void> {
       const b = recountThumbsBytesAsync()
       const [ra, rb] = await Promise.all([a, b])
       check('U2b 并发两次重算只跑一份（同一 Promise、结果一致）', a === b && ra === rb, `same=${a === b} ra=${String(ra)} rb=${String(rb)}`)
+    }
+
+    // ---------- U2c：`.thumbs` 根目录的散文件（占位图）必须计入账本 ----------
+    //
+    // 为什么单列一段而不是并进 U2：U2 用的是同一个「两层遍历」真值，两边一起漏就会一起绿。
+    // 这里用**差值**独立判定：种一个已知大小的根文件 → 重算必须恰好多出这么多；删掉 → 又少回去。
+    {
+      const ROOT_FILE = 'placeholder-zz-smoke.webp'
+      const ROOT_BYTES = 12_345
+      writeFileSync(join(thumbsDir, ROOT_FILE), Buffer.alloc(ROOT_BYTES, 0x5a))
+      markThumbsBytesDirty()
+      const withRoot = await recountThumbsBytesAsync()
+      rmSync(join(thumbsDir, ROOT_FILE), { force: true })
+      markThumbsBytesDirty()
+      const withoutRoot = await recountThumbsBytesAsync()
+      const delta = typeof withRoot === 'number' && typeof withoutRoot === 'number' ? withRoot - withoutRoot : -1
+      result.u2c = { withRoot, withoutRoot, delta }
+      check(
+        `U2c .thumbs 根目录散文件计入账本：种 ${ROOT_BYTES}B 后重算差值恰为 ${ROOT_BYTES}（实测 ${delta}）`,
+        delta === ROOT_BYTES,
+        `with=${String(withRoot)} without=${String(withoutRoot)} delta=${delta}`
+      )
+      check(
+        'U2c 重算值 == 独立遍历真值（真值口径已含根目录散文件）',
+        typeof withoutRoot === 'number' &&
+          Math.abs(withoutRoot - trueThumbsBytes(thumbsDir)) <= Math.max(2048, withoutRoot * 0.01),
+        `counted=${String(withoutRoot)} true=${trueThumbsBytes(thumbsDir)}`
+      )
     }
 
     // ---------- U4：整条开库路径的同步耗时（用户能感觉到的就是这个数）----------
@@ -367,6 +416,36 @@ export async function runSmokeUsage(): Promise<void> {
       )
       clearThumbFailures()
       check('U6 clearThumbFailures() 能整表重置（清缓存/换库后重新给一次机会）', failedThumbCount() === 0, String(failedThumbCount()))
+
+      // ---------- U7：黑名单的两条**产品路径**接线 ----------
+      //
+      // `thumbs.ts` 一直承诺「清缓存/换库后重新给一次机会」，但产品代码一处都没调：
+      // 清完缓存那张曾经失败过的素材永远不会重建；切库后旧库的失败记录还会挡住新库里同 id 的素材。
+      // 判别力：把 cache.ts 的 clearThumbFailures() 或 main.ts 的 registerLibrarySwitchHook 删掉 → 对应那条立刻红。
+      check(
+        'U7 换库通知口已接线（main.ts 模块顶层注册了 library 切换回调）',
+        hasLibrarySwitchHook() === true,
+        String(hasLibrarySwitchHook())
+      )
+
+      const seedFailures = async (): Promise<number> => {
+        clearThumbFailures()
+        await new Promise<void>((resolve) => {
+          ensureBatch(rows.slice(0, 2) as never, 'grid', () => resolve(), { lowPriority: true, limit: 2 })
+        })
+        return failedThumbCount()
+      }
+
+      const seeded1 = await seedFailures()
+      check('U7 前置：能种出 2 条失败记录（否则后面两条是空转）', seeded1 === 2, String(seeded1))
+      clearCache('derived') // 任意一类清理都意味着「重来一次」
+      check('U7 清理缓存（cache:clear）会清空失败黑名单', failedThumbCount() === 0, String(failedThumbCount()))
+
+      const seeded2 = await seedFailures()
+      check('U7 前置：换库前黑名单里有 2 条', seeded2 === 2, String(seeded2))
+      closeCurrent()
+      openLibrary(lib.path)
+      check('U7 换库（setCurrent/closeCurrent 通知）会清空失败黑名单', failedThumbCount() === 0, String(failedThumbCount()))
     }
 
     result.checks = checks

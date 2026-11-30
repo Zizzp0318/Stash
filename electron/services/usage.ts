@@ -94,27 +94,47 @@ export function setThumbsBytesNotifier(fn: (() => void) | null): void {
 let recounting: Promise<number | null> | null = null
 
 /**
- * 同步遍历（两层：`.thumbs/<hash>/<file>`）。**只给测试/兜底用**，正常路径别再调它。
+ * 同步遍历（`.thumbs` 根目录散文件 + 一层 hash 目录下的产物）。**只给测试/兜底用**，正常路径别再调它。
+ *
+ * ⚠️ 根目录这一层**必须算**（2026-11-30 修）：`.thumbs` 根下躺着
+ * `placeholder-{audio|text}.webp`（占位图模板，全局一份）与写一半的 `*.tmp`，
+ * 而早先只遍历两层（`{hash}/{file}`）→ 重算值系统性偏低，账本与 `cache:stats`
+ * 的总数永远差一块（`--smoke-usage` 的 U2c 盯的就是这条）。
  */
 export function thumbsDirBytesSync(root: string): number {
-  let hashes: string[]
+  let names: string[]
   try {
-    hashes = readdirSync(root)
+    names = readdirSync(root)
   } catch {
     return 0
   }
   let total = 0
-  for (const h of hashes) {
-    const dir = join(root, h)
+  for (const n of names) {
+    const abs = join(root, n)
+    let isDir = false
+    try {
+      isDir = statSync(abs).isDirectory()
+    } catch {
+      continue
+    }
+    if (!isDir) {
+      // 根目录散文件：占位图模板 / 临时文件
+      try {
+        total += statSync(abs).size
+      } catch {
+        /* 正被写入/刚被清理，跳过 */
+      }
+      continue
+    }
     let files: string[]
     try {
-      files = readdirSync(dir)
+      files = readdirSync(abs)
     } catch {
       continue
     }
     for (const f of files) {
       try {
-        total += statSync(join(dir, f)).size
+        total += statSync(join(abs, f)).size
       } catch {
         /* 正被写入/刚被清理，跳过 */
       }
@@ -147,20 +167,28 @@ export function recountThumbsBytesAsync(): Promise<number | null> {
     }
     let total = 0
     try {
-      const hashes = await readdir(join(libPath, '.thumbs'))
-      for (let i = 0; i < hashes.length; i++) {
-        const dir = join(libPath, '.thumbs', hashes[i])
+      const root = join(libPath, '.thumbs')
+      // 顶层项既可能是 hash 目录，也可能是根目录散文件（占位图 / 写一半的 tmp）——
+      // 两类都要算，否则账本比 `cache:stats` 的总数永远少一块（见 thumbsDirBytesSync 的说明）。
+      const names = await readdir(root)
+      for (let i = 0; i < names.length; i++) {
+        const abs = join(root, names[i])
         try {
-          const files = await readdir(dir)
-          for (const f of files) {
-            try {
-              total += (await stat(join(dir, f))).size
-            } catch {
-              /* 遍历途中被删（并发清理）就跳过 */
+          const st = await stat(abs)
+          if (st.isFile()) {
+            total += st.size
+          } else {
+            const files = await readdir(abs)
+            for (const f of files) {
+              try {
+                total += (await stat(join(abs, f))).size
+              } catch {
+                /* 遍历途中被删（并发清理）就跳过 */
+              }
             }
           }
         } catch {
-          /* 目录刚被删掉/改名，跳过 */
+          /* 目录/文件刚被删掉或改名，跳过 */
         }
         if (i > 0 && i % YIELD_EVERY === 0) {
           await new Promise<void>((r) => setImmediate(r))
