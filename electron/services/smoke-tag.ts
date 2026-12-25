@@ -656,7 +656,8 @@ export async function runSmokeTag(win: BrowserWindow): Promise<void> {
     await sleep(500)
     R.h8_modal = await modalInfo()
     await capture('shot-tag-delasset-confirm.png')
-    R.h8_confirmClicked = await clickModalBtn('删除')
+    // 删除 = 移入回收站：确认弹窗的确认按钮文案已从「删除」改为「移入回收站」
+    R.h8_confirmClicked = await clickModalBtn('移入回收站')
     await sleep(1400)
     moveAway()
     await sleep(200)

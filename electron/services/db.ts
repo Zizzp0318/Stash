@@ -99,6 +99,13 @@ CREATE TABLE IF NOT EXISTS assets (
   file_mtime INTEGER NOT NULL,
   imported_at INTEGER NOT NULL,
   missing INTEGER DEFAULT 0,
+  -- 回收站：NULL = 正常；非 NULL = 删除时间（ms）。
+  -- 回收站里的行 rel_path 指向 库/.trash/...；folder_id 仍保留所属文件夹
+  -- （还原时回原文件夹；文件夹被删时该行会被 library.deleteFolder 一并彻底删除）
+  deleted_at INTEGER,
+  -- 移入回收站时摘下的标签 id 列表（JSON 数组）：标签关联先摘掉（归零标签照常自删），
+  -- 还原时按这份清单把仍然存在的标签重新挂回去
+  trash_tags TEXT,
   -- 生成参数（AI 出图的提示词/模型/采样器等，JSON）。见 services/genmeta.ts
   gen_meta TEXT,
   -- 已扫过的类别位标记：1=生成参数 2=AI 来源。用位而不是「有没有值」，
@@ -125,7 +132,6 @@ CREATE INDEX IF NOT EXISTS idx_assets_hash   ON assets(content_hash);
 --   · 反过来说：只有「老代码会读错 / 写坏」的结构变更才配 +1 并进 migrate() 阶梯。
 -- 建索引本身的成本：10 万条 25ms（一次性，发生在老库首次打开时；新库随建表一起建）。
 CREATE INDEX IF NOT EXISTS idx_assets_imported_at ON assets(imported_at);
-
 CREATE TABLE IF NOT EXISTS tags (
   id INTEGER PRIMARY KEY,
   name TEXT UNIQUE NOT NULL,
@@ -196,6 +202,17 @@ export function openDatabase(stashFile: string): DB {
   ensureAdditiveColumns(db)
   // 文件夹的图标/颜色：用户数据而非派生字段，单独补列（老库打开时幂等 ADD COLUMN）
   ensureFolderColumns(db)
+  // 回收站时间列（用户数据，不属于派生字段注册表）
+  ensureColumn(db, 'assets', 'deleted_at', 'INTEGER')
+  ensureColumn(db, 'assets', 'trash_tags', 'TEXT')
+  // 回收站索引：必须在 deleted_at 列补齐**之后**再建 —— 老库建表时没有这列，
+  // 写进 SCHEMA 会让老库一打开就报 `no such column: deleted_at`。
+  // 用**部分索引**（只收已删除行）：普通的 ON assets(deleted_at) 会让
+  // `WHERE deleted_at IS NULL ORDER BY imported_at DESC` 被规划成
+  // 「走 deleted_at 索引 + USE TEMP B-TREE FOR ORDER BY」，60k 行实测 0.38ms → 51ms，
+  // 默认列表翻页的索引优化被整个吃掉。旧版建过的普通索引顺手 DROP（索引可随时重建）。
+  db.exec('DROP INDEX IF EXISTS idx_assets_deleted_at')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_assets_trash ON assets(deleted_at) WHERE deleted_at IS NOT NULL')
   // ② 版本阶梯迁移（**只在版本号偏小时跑**）：留给 ADD COLUMN 表达不了的破坏性变更。
   //    成功后把版本号回写到当前值；stored === 当前 → 什么都不写（正常路径）。
   if (stored < SCHEMA_VERSION) {

@@ -170,6 +170,8 @@ export interface StashAssetRow {
   file_mtime: number
   imported_at: number
   missing: number
+  /** 回收站删除时间（ms）；null/undefined = 正常素材 */
+  deleted_at?: number | null
 }
 
 export interface StashAssetDetail extends StashAssetRow {
@@ -205,12 +207,18 @@ export interface StashAssetApi {
     rating?: number
     fav?: boolean
     keyword?: string
+    /** 回收站视图：true = 只看已删除（回收站）里的素材 */
+    trash?: boolean
     sort?: string
     order?: string
     offset?: number
     limit?: number
   }) => Promise<{ ok: boolean; data?: { total: number; items: StashAssetRow[] }; error?: string }>
-  counts: () => Promise<{ ok: boolean; data?: { total: number; byFolder: Record<string, number>; byTag: Record<string, number> }; error?: string }>
+  counts: () => Promise<{
+    ok: boolean
+    data?: { total: number; byFolder: Record<string, number>; byTag: Record<string, number>; trashed: number }
+    error?: string
+  }>
   get: (id: number) => Promise<{ ok: boolean; data?: StashAssetDetail; error?: string }>
   /**
    * 一批素材的标签分布（`tagId → 命中素材数`）。
@@ -226,8 +234,26 @@ export interface StashAssetApi {
     data?: { moved: number; renamed: number; failed: StashBulkFail[] }
     error?: string
   }>
-  /** 批量删除：直接从磁盘删除，不可恢复（无回收站）。`pruned` = 连带失去全部素材的标签 */
+  /** 批量彻底删除：直接从磁盘删除，不可恢复（回收站里的「彻底删除」与「清空回收站」走这里） */
   remove: (ids: number[]) => Promise<{
+    ok: boolean
+    data?: { deleted: number; failed: StashBulkFail[]; pruned: StashPrunedTag[] }
+    error?: string
+  }>
+  /** 批量移入回收站（软删除：文件搬进 `.trash/`，索引保留，可还原）。`pruned` = 标签被摘空后自动清除的清单 */
+  trash: (ids: number[]) => Promise<{
+    ok: boolean
+    data?: { trashed: number; failed: StashBulkFail[]; pruned: StashPrunedTag[] }
+    error?: string
+  }>
+  /** 从回收站还原到原文件夹（原名被占用会自动加序号） */
+  restore: (ids: number[]) => Promise<{
+    ok: boolean
+    data?: { restored: number; failed: StashBulkFail[] }
+    error?: string
+  }>
+  /** 清空回收站（彻底删除回收站内全部素材，不可恢复） */
+  emptyTrash: () => Promise<{
     ok: boolean
     data?: { deleted: number; failed: StashBulkFail[]; pruned: StashPrunedTag[] }
     error?: string
@@ -625,6 +651,56 @@ export interface StashAppApi {
   openUserData: () => Promise<{ ok: boolean; data?: { opened: boolean; error: string | null }; error?: string }>
 }
 
+export interface StashSimilarItem {
+  id: number
+  name: string
+  /** 展示用文件夹路径（`修图 / 成片`） */
+  folder: string
+  w: number | null
+  h: number | null
+  /** 字节 */
+  size: number
+  /** 扩展名大写 */
+  fmt: string
+  /** 导入时间（ms） */
+  date: number
+  /** 缩略图 content_hash；不合法时为 null */
+  hash: string | null
+}
+
+export interface StashSimilarGroup {
+  id: string
+  kind: 'exact' | 'near'
+  /** 相似度百分比（字节相同恒 100） */
+  sim: number
+  /** 组内两两 pHash / dHash 汉明距离的最大值 */
+  pd: number
+  dd: number
+  /** ≥2 张；推荐保留的排最前 */
+  members: StashSimilarItem[]
+  /** 推荐保留的 member id */
+  recommended: number
+  /** 删掉其余成员可释放的字节数 */
+  reclaim: number
+}
+
+export interface StashSimilarScanResult {
+  groups: StashSimilarGroup[]
+  /** 参与比对的图片数 */
+  scanned: number
+  /** 还没算指纹、本次未参与比对的图片数 */
+  pending: number
+  /** 成员过多被忽略的簇数 */
+  oversized: number
+  tookMs: number
+  thresholds: { p: number; d: number }
+}
+
+export interface StashSimilarApi {
+  /** 扫描库内重复 / 相似图片（只读索引里的感知指纹，不碰文件） */
+  scan: () => Promise<{ ok: boolean; data?: StashSimilarScanResult; error?: string }>
+}
+
 export interface StashApi {
   /** 冒烟环境标记（--smoke-* 启动时为 true）。生产恒 false */
   isSmoke: boolean
@@ -635,6 +711,7 @@ export interface StashApi {
   thumb: StashThumbApi
   sys: StashSysApi
   asset: StashAssetApi
+  similar: StashSimilarApi
   preview: StashPreviewApi
   shell: StashShellApi
   /** 检查更新（关于页的旋转小按钮） */

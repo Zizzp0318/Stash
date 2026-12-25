@@ -68,6 +68,11 @@ export const DERIVED_FIELDS: DerivedField[] = [
     setting: 'palette',
     addColumn: null
   },
+  // 相似图检测用的 64 位感知指纹（16 位 hex）。与色板/尺寸同属「生成缩略图时顺带写回」，
+  // 但**不受 `importing.palette` 开关控制**（相似图是独立功能，不跟着色板关掉就哑火）。
+  // 无开关 → `thumbSinkWhere` 永远把它们算进欠账条件，老库打开会自动补算。
+  { col: 'phash', producer: 'thumb', types: ['image'], pending: 'phash IS NULL', sink: true, addColumn: 'TEXT' },
+  { col: 'dhash', producer: 'thumb', types: ['image'], pending: 'dhash IS NULL', sink: true, addColumn: 'TEXT' },
   {
     col: 'duration_ms',
     producer: 'thumb',

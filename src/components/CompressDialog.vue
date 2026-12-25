@@ -208,7 +208,7 @@ watch(running, (v) => {
           </div>
 
           <div class="cp-warn" data-cp-warn>
-            原文件会被<strong>删除并替换</strong>，不可恢复（本项目没有回收站）。
+            原文件会被<strong>删除并替换</strong>，不可恢复（压缩不进回收站）。
             压缩后如果反而更大、或校验不过，该张会<strong>自动跳过</strong>、原文件不动。
             动态图与无法解码的图一律不碰。
           </div>

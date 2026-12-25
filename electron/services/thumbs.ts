@@ -12,8 +12,9 @@ import { requireCurrent, getLibrary } from './library'
 // （db.ts → derived.ts，thumbs.ts → derived.ts；走值导入迟早把这条边变成环）。
 import type { DB } from './db'
 import { getSettings } from './config'
-import { isThumbHash, relFromLib } from './paths'
+import { isThumbHash, relFromLib, resolveInLib } from './paths'
 import { thumbSinkWhere } from './derived'
+import { perceptualHashes } from './fingerprint'
 import { decodeHeifToJpeg, isHeifExt } from './heif'
 import { bumpThumbsBytes } from './usage'
 
@@ -343,7 +344,14 @@ async function ensureOne(asset: { id: number; type: string; ext: string; content
   const out = thumbFile(hash, size, libPath)
   if (existsSync(out)) return { path: out, generated: false, hash }
 
-  const abs = join(libPath, ...asset.rel_path.split('/'))
+  // rel_path 来自库内 SQLite：越界（`..`）一律当「源文件不可用」并记黑名单，绝不读库外文件
+  let abs: string
+  try {
+    abs = resolveInLib(libPath, asset.rel_path)
+  } catch {
+    if (failedThumbs.size < FAILED_MAX) failedThumbs.add(failKey(asset.id, size, hash))
+    return null
+  }
   if (!existsSync(abs)) {
     // 源文件不在：这不是「解码失败」，但同样别让回填每轮都去捞它 —— 记黑名单，等文件回来
     // （`health.scan` / watcher 会把行标 missing 或恢复，那时 hash/存在性变了会重新给它机会）
@@ -746,8 +754,8 @@ async function writeImageMeta(asset: { id: number; rel_path: string; ext: string
   if (!db0) return // 进来时库已经不对：连读都不用读
   const row = db0.prepare('SELECT width FROM assets WHERE id=?').get(asset.id) as { width: number | null } | undefined
   if (!row || row.width != null) return // 已写过
-  const abs = join(libPath, ...asset.rel_path.split('/'))
   try {
+    const abs = resolveInLib(libPath, asset.rel_path)
     // HEIC 也走这里（`openImageSource` 先解码）：否则这三个扩展名的卡片永远按 0×0 排版
     const { width, height } = orientedDims(await (await openImageSource(abs, asset.ext)).metadata())
     // ⚠️ 解码之后**重新确认**库还是同一个：变了就放弃写回（绝不写进新库 id 相同的行）
@@ -771,6 +779,8 @@ async function writeImageMeta(asset: { id: number; rel_path: string; ext: string
 async function writeIndexFields(asset: { id: number; rel_path: string; ext: string }, libPath: string): Promise<void> {
   // 尺寸那条自己会过 `dbIf`（见 `writeImageMeta`）；这里继续用同一个 libPath，不现取当前库
   await writeImageMeta(asset, libPath)
+  // 感知指纹（相似图检测）与色板开关无关：开关只决定「要不要算五色板」
+  await writeFingerprint(asset, libPath)
   if (!getSettings().importing.palette) return
   // `await writeImageMeta` 之后又是新的异步边界 → 读之前先确认库没变。
   // 读和写是**两个** await 边界（中间还夹着 `computePalette` 的一次完整解码），
@@ -781,7 +791,12 @@ async function writeIndexFields(asset: { id: number; rel_path: string; ext: stri
     | { palette: string | null }
     | undefined
   if (!row || row.palette != null) return
-  const abs = join(libPath, ...asset.rel_path.split('/'))
+  let abs: string
+  try {
+    abs = resolveInLib(libPath, asset.rel_path)
+  } catch {
+    return
+  }
   const pal = await computePalette(abs, asset.ext)
   if (!pal) return
   // 算色板可能要几百毫秒（HEIC 全解码）→ 写回前**重新确认**库还是同一个
@@ -831,7 +846,12 @@ async function writeVideoMetaIfPending(asset: { id: number; rel_path: string }, 
     | { duration_ms: number | null }
     | undefined
   if (!row || row.duration_ms != null) return
-  const abs = join(libPath, ...asset.rel_path.split('/'))
+  let abs: string
+  try {
+    abs = resolveInLib(libPath, asset.rel_path)
+  } catch {
+    return
+  }
   if (!existsSync(abs)) return
   try {
     // `await probe()` 是异步边界（ffmpeg 子进程），写回由 `writeVideoMeta` 自己再过一次 dbIf
@@ -865,6 +885,61 @@ export async function computePalette(abs: string, ext = ''): Promise<string | nu
   } catch {
     return null
   }
+}
+
+/**
+ * 感知指纹（pHash / dHash）：先按 EXIF 摆正、透明底铺白、转灰度缩到 32×32，
+ * 再用 `fingerprint.perceptualHashes` 算两个 64 位指纹。**不在这里写库**，只算。
+ *
+ * 透明底铺白是必须的：直接丢 alpha 时透明 PNG 的 RGB 常是全 0，整图变纯黑，
+ * 于是所有透明素材的指纹都一样、被判成一堆重复。
+ */
+export async function computePerceptual(abs: string, ext = ''): Promise<{ phash: string; dhash: string } | null> {
+  try {
+    const { data, info } = await (await openImageSource(abs, ext))
+      .rotate()
+      .flatten({ background: '#ffffff' })
+      .greyscale()
+      .resize(32, 32, { fit: 'fill' })
+      .raw({ depth: 'uchar' })
+      .toBuffer({ resolveWithObject: true })
+    if (info.width !== 32 || info.height !== 32) return null
+    const gray = new Uint8Array(32 * 32)
+    const ch = info.channels
+    for (let i = 0; i < gray.length; i++) gray[i] = data[i * ch]
+    return perceptualHashes(gray)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 写回感知指纹（幂等：两个字段都已有值就不再算）。
+ *
+ * 与 `computePalette` / `writeImageMeta` 相同的库安全约定：中间的 `await` 之后库可能已经切了，
+ * 写库前必须用 `dbIf(libPath)` 复核，不能 `requireCurrent()`。
+ */
+async function writeFingerprint(
+  asset: { id: number; rel_path: string; ext: string },
+  libPath: string
+): Promise<void> {
+  const db0 = dbIf(libPath)
+  if (!db0) return
+  const row = db0.prepare('SELECT phash, dhash FROM assets WHERE id=?').get(asset.id) as
+    | { phash: string | null; dhash: string | null }
+    | undefined
+  if (!row || (row.phash != null && row.dhash != null)) return
+  let abs: string
+  try {
+    abs = resolveInLib(libPath, asset.rel_path)
+  } catch {
+    return
+  }
+  const fp = await computePerceptual(abs, asset.ext)
+  if (!fp) return
+  const db = dbIf(libPath)
+  if (!db) return
+  db.prepare('UPDATE assets SET phash=?, dhash=? WHERE id=?').run(fp.phash, fp.dhash, asset.id)
 }
 
 // —— 队列 ——

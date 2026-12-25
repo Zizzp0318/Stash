@@ -9,7 +9,26 @@
  * `library.ts ↔ watcher.ts` 那类 import 成环会立刻复发（见 MEMORY.md I3 的教训）。
  */
 
-import { relative } from 'path'
+import { isAbsolute, join, relative } from 'path'
+
+/**
+ * 库内相对路径 → 绝对路径，并做**越界校验**（全仓唯一入口）。
+ *
+ * 为什么必须集中（安全闸）：`rel_path` 来自库里的 SQLite（库目录被设计成可拷贝/分享的），
+ * 它不一定是本进程写进去的。直接 `join(libPath, ...rel_path.split('/'))` 时，`..` 段会被
+ * `join` 归一化后**逃出库根** —— 一个被构造过的库可以让「用默认应用打开」启动任意 exe、
+ * 让文本保存写穿到库外任意文件、让 `stash://media` 把库外文件读出来。
+ *
+ * 判据一律走 `path.relative`（与 `isSameOrUnder` / 铁律 A4 同源）：库路径可能带正斜杠 /
+ * 尾分隔符 / Windows 大小写差异，手工前缀算术必漏。越界抛 `ERR_OUTSIDE_LIBRARY`。
+ */
+export function resolveInLib(libPath: string, relPath: string): string {
+  if (typeof relPath !== 'string' || !relPath || relPath.includes('\0')) throw new Error('ERR_OUTSIDE_LIBRARY')
+  const abs = join(libPath, ...relPath.split(/[\\/]+/).filter(Boolean))
+  const rel = relative(libPath, abs)
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('ERR_OUTSIDE_LIBRARY')
+  return abs
+}
 
 /** 拼接库内相对路径（统一用 `/` 分隔；空段自动丢弃） */
 export function toRel(...segs: string[]): string {

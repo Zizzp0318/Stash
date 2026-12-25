@@ -7,7 +7,7 @@ import { requireCurrent, mkdirRel } from './library'
 import { getSettings } from './config'
 import { uniqueName } from './naming'
 import { moveFileSync } from './fsutil'
-import { toRel } from './paths'
+import { resolveInLib, toRel } from './paths'
 import type { DB } from './db'
 import { relPathTaken } from './db'
 
@@ -357,14 +357,14 @@ function runImport(opts: RunImportOptions): { importId: number } {
     if (opts.folderId != null) {
       const f = db.prepare('SELECT path FROM folders WHERE id=?').get(opts.folderId) as { path: string } | undefined
       if (!f) throw new Error('ERR_FOLDER_NOT_FOUND')
-      base = { id: opts.folderId, path: f.path, dest: join(libPath, ...f.path.split('/')) }
+      base = { id: opts.folderId, path: f.path, dest: resolveInLib(libPath, f.path) }
     } else {
       // 未指定文件夹（用户当时在「所有素材」/ 标签视图）：
       // - 文件夹导入带了 `rootBaseName` → 在**库根**建这个目录当落点（`风景/a.png`）；
       // - 其余（单文件导入）→ 兜底到「未分类」：那时没有"自身名字"可当文件夹名，
       //   而 `assets.folder_id` 是 NOT NULL，必须有个真实文件夹。
       const made = mkdirRel(opts.rootBaseName ?? '未分类')
-      base = { id: made.id, path: made.path, dest: join(libPath, ...made.path.split('/')) }
+      base = { id: made.id, path: made.path, dest: resolveInLib(libPath, made.path) }
     }
 
     /**
@@ -384,7 +384,7 @@ function runImport(opts: RunImportOptions): { importId: number } {
       const target: TargetDir = {
         id: folder.id,
         path: folder.path,
-        dest: join(libPath, ...folder.path.split('/'))
+        dest: resolveInLib(libPath, folder.path)
       }
       dirCache.set(relDir, target)
       return target
@@ -501,7 +501,13 @@ function runImport(opts: RunImportOptions): { importId: number } {
     ): boolean => {
       const rel = toRel(target.path, name)
       if (dup.missing !== 1 || dup.rel_path.toLowerCase() !== rel.toLowerCase()) return false
-      const abs = join(libPath, ...dup.rel_path.split('/'))
+      // 越界（或被构造的库）时 rel_path 由 resolveInLib 拒掉 → 走失败分支，绝不写库外文件
+      let abs: string
+      try {
+        abs = resolveInLib(libPath, dup.rel_path)
+      } catch {
+        return false
+      }
       if (existsSync(abs)) return false
       mkdirSync(dirname(abs), { recursive: true })
       if (mode === 'move') moveFileSync(src, abs)

@@ -114,6 +114,12 @@ contextBridge.exposeInMainWorld('stash', {
     bulkUpdate: (ids: number[], patch: unknown) => ipcRenderer.invoke('asset:bulk-update', { ids, patch }),
     move: (ids: number[], folderId: number) => ipcRenderer.invoke('asset:move', { ids, folderId }),
     remove: (ids: number[]) => ipcRenderer.invoke('asset:delete', { ids }),
+    /** 批量移入回收站（软删除，可还原；物理文件搬到库内 `.trash/`） */
+    trash: (ids: number[]) => ipcRenderer.invoke('asset:trash', { ids }),
+    /** 从回收站还原到原文件夹（原名被占自动加序号） */
+    restore: (ids: number[]) => ipcRenderer.invoke('asset:restore', { ids }),
+    /** 清空回收站（彻底删除回收站里的全部素材，不可恢复） */
+    emptyTrash: () => ipcRenderer.invoke('asset:empty-trash'),
     /** 重命名文件名（物理文件 + name/rel_path 同步；扩展名不可改） */
     rename: (id: number, name: string) => ipcRenderer.invoke('asset:rename', { id, name }),
     /** 库内复制：在目标文件夹生成一份带评分/喜欢/备注/标签的副本 */
@@ -227,6 +233,10 @@ contextBridge.exposeInMainWorld('stash', {
     stats: () => ipcRenderer.invoke('health:stats'),
     scan: () => ipcRenderer.invoke('health:scan'),
     clean: () => ipcRenderer.invoke('health:clean')
+  },
+  /** 重复 / 相似图片扫描（按感知指纹分组；删除动作复用 asset.trash，走回收站） */
+  similar: {
+    scan: () => ipcRenderer.invoke('similar:scan')
   },
   app: {
     info: () => ipcRenderer.invoke('app:info'),

@@ -26,6 +26,7 @@ import { BrowserWindow } from 'electron'
 import sharp from 'sharp'
 import { requireCurrent } from './library'
 import { getSettings } from './config'
+import { resolveInLib } from './paths'
 
 /** 识别出的生成器。`unknown` = 有生成参数但认不出是哪家 */
 export type GenGenerator =
@@ -879,9 +880,10 @@ export async function scanAsset(job: MetaJob): Promise<void> {
   const wantAi = s.importing.detectAi
   if (!wantMeta && !wantAi) return // 交给 backfillMeta 早退，这里再兜一层
 
-  const abs = join(libPath, ...job.rel_path.split('/'))
   let out: ScanOutput = { meta: null, ai: null }
   try {
+    // 越界的 rel_path 也走 catch：只落 gen_state 不重试（同"读失败"一样的收敛方式）
+    const abs = resolveInLib(libPath, job.rel_path)
     const md = await sharp(abs).metadata()
     // 开关关掉的那一类连读都不读（头部读取是额外的 IO）
     const head = wantAi ? readHead(abs) : null
@@ -989,7 +991,9 @@ export function backfillMeta(): { queued: number } {
 
   const { db } = requireCurrent()
   const rows = db
-    .prepare(`SELECT id, rel_path FROM assets WHERE missing=0 AND type='image' AND (coalesce(gen_state,0) & ?) <> ?`)
+    .prepare(
+      `SELECT id, rel_path FROM assets WHERE missing=0 AND type='image' AND deleted_at IS NULL AND (coalesce(gen_state,0) & ?) <> ?`
+    )
     .all(mask, mask) as unknown as MetaJob[]
   const fresh = rows.filter((r) => !queuedIds.has(r.id))
   if (!fresh.length) return { queued: 0 }

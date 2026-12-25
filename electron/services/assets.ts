@@ -1,12 +1,12 @@
 import { copyFileSync, existsSync, mkdirSync, rmSync, statSync, unlinkSync } from 'fs'
-import { extname, isAbsolute, join } from 'path'
+import { dirname, extname, isAbsolute, join } from 'path'
 import { shell } from 'electron'
 import { requireCurrent, mkdirRel, pruneUnlinkedTags } from './library'
 import { importFiles } from './importer'
 import { uniqueName } from './naming'
 import { derivedCopyCols } from './derived'
 import { moveFileSync, renameWithShortRetrySync } from './fsutil'
-import { isThumbHash, relFromLib, subtreeOfPath, toRel, validateName } from './paths'
+import { isThumbHash, relFromLib, resolveInLib, subtreeOfPath, toRel, validateName } from './paths'
 import { escapeLike, relPathTaken, type DB } from './db'
 
 export interface AssetQuery {
@@ -25,13 +25,19 @@ export interface AssetQuery {
   fav?: boolean
   keyword?: string
   missing?: boolean
-  sort?: 'imported_at' | 'name' | 'size' | 'rating'
+  /**
+   * 回收站视图：`true` = 只看已删除（回收站）里的素材。
+   * 回收站里的素材不再受 folderId / tagId 导航约束（原文件夹可能已变动），
+   * 但关键词/类型/评分/喜欢筛选仍生效。默认（`false`/未传）只看正常素材。
+   */
+  trash?: boolean
+  sort?: 'imported_at' | 'name' | 'size' | 'rating' | 'deleted_at'
   order?: 'asc' | 'desc'
   offset?: number
   limit?: number
 }
 
-const SORTABLE = new Set(['imported_at', 'name', 'size', 'rating'])
+const SORTABLE = new Set(['imported_at', 'name', 'size', 'rating', 'deleted_at'])
 
 /**
  * 单次查询返回的**硬上限**。
@@ -67,21 +73,29 @@ function subtreeIds(db: DB, rootId: number): number[] {
 
 export function listAssets(q: AssetQuery): { total: number; items: unknown[] } {
   const { db } = requireCurrent()
+  const inTrash = q.trash === true
 
   const where: string[] = []
   const params: Array<string | number> = []
 
-  if (q.folderId != null) {
-    if (q.folderDeep) {
-      const ids = subtreeIds(db, q.folderId)
-      where.push(`a.folder_id IN (${ids.map(() => '?').join(',')})`)
-      params.push(...ids)
-    } else {
-      where.push('a.folder_id = ?')
-      params.push(q.folderId)
+  // 回收站是独立的两个世界：正常视图永远排除已删除行；回收站视图只看已删除行，
+  // 且不再叠加文件夹/标签定位（删掉后原文件夹可能已经改名/不存在）。
+  if (inTrash) {
+    where.push('a.deleted_at IS NOT NULL')
+  } else {
+    where.push('a.deleted_at IS NULL')
+    if (q.folderId != null) {
+      if (q.folderDeep) {
+        const ids = subtreeIds(db, q.folderId)
+        where.push(`a.folder_id IN (${ids.map(() => '?').join(',')})`)
+        params.push(...ids)
+      } else {
+        where.push('a.folder_id = ?')
+        params.push(q.folderId)
+      }
     }
+    if (q.tagId != null) { where.push('a.id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ?)'); params.push(q.tagId) }
   }
-  if (q.tagId != null) { where.push('a.id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ?)'); params.push(q.tagId) }
   if (q.type) { where.push('a.type = ?'); params.push(q.type) }
   if (q.rating != null && q.rating > 0) { where.push('a.rating >= ?'); params.push(q.rating) }
   if (q.fav) where.push('a.is_fav = 1')
@@ -97,7 +111,11 @@ export function listAssets(q: AssetQuery): { total: number; items: unknown[] } {
   }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
 
-  const sortCol = SORTABLE.has(q.sort ?? '') ? `a.${q.sort}` : 'a.imported_at'
+  const sortCol = SORTABLE.has(q.sort ?? '')
+    ? `a.${q.sort}`
+    : inTrash
+      ? 'a.deleted_at'
+      : 'a.imported_at'
   const order = q.order === 'asc' ? 'ASC' : 'DESC'
   const limit = Math.max(0, Math.min(q.limit ?? 200, LIST_LIMIT_MAX))
   const offset = q.offset ?? 0
@@ -223,8 +241,9 @@ export function renameAsset(id: number, rawName: string): RenameResult {
   if (newExt !== oldExt) throw new Error('ERR_EXT_CHANGED')
 
   const dirRel = row.rel_path.includes('/') ? row.rel_path.slice(0, row.rel_path.lastIndexOf('/')) : ''
-  const dirAbs = dirRel ? join(libPath, ...dirRel.split('/')) : libPath
-  const oldAbs = join(libPath, ...row.rel_path.split('/'))
+  // 走 resolveInLib：rel_path 来自库内 SQLite，脏值 `..` 不能逃出库根（见 paths.ts 安全闸说明）
+  const oldAbs = resolveInLib(libPath, row.rel_path)
+  const dirAbs = dirname(oldAbs)
   if (!existsSync(oldAbs)) throw new Error('ERR_ASSET_MISSING')
 
   // 目标名被占用 → 自动换名。仅大小写变化（a.png → A.png）在 Windows 上是同一个文件，
@@ -285,7 +304,7 @@ export function moveAssets(ids: number[], folderId: number): { moved: number; re
     | { id: number; path: string }
     | undefined
   if (!folder) throw new Error('ERR_FOLDER_NOT_FOUND')
-  const destDir = join(libPath, ...folder.path.split('/'))
+  const destDir = resolveInLib(libPath, folder.path)
   mkdirSync(destDir, { recursive: true })
 
   const ph = ids.map(() => '?').join(',')
@@ -300,7 +319,7 @@ export function moveAssets(ids: number[], folderId: number): { moved: number; re
   try {
     for (const row of rows) {
       try {
-        const src = join(libPath, ...row.rel_path.split('/'))
+        const src = resolveInLib(libPath, row.rel_path)
         const targetRel = toRel(folder.path, row.name)
         if (row.rel_path === targetRel && existsSync(src)) {
           // 已在目标文件夹，无需搬动
@@ -376,7 +395,7 @@ export function copyAssets(
   } else {
     target = mkdirRel('未分类')
   }
-  const destDir = join(libPath, ...target.path.split('/'))
+  const destDir = resolveInLib(libPath, target.path)
   mkdirSync(destDir, { recursive: true })
 
   const ph = ids.map(() => '?').join(',')
@@ -397,7 +416,7 @@ export function copyAssets(
   try {
     for (const row of rows) {
       try {
-        const src = join(libPath, ...row.rel_path.split('/'))
+        const src = resolveInLib(libPath, row.rel_path)
         if (!existsSync(src)) {
           failed.push({ id: row.id, name: row.name, error: '源文件不存在' })
           continue
@@ -506,7 +525,14 @@ export function deleteAssets(ids: number[]): {
 
   let deleted = 0
   for (const row of rows) {
-    const file = join(libPath, ...row.rel_path.split('/'))
+    let file: string
+    try {
+      file = resolveInLib(libPath, row.rel_path)
+    } catch (e) {
+      // rel_path 越界（被构造过的库）：不碰库外文件，也不删索引，报失败让用户知道
+      failed.push({ id: row.id, name: row.name, error: errMsg(e) })
+      continue
+    }
 
     if (existsSync(file)) {
       try {
@@ -540,6 +566,166 @@ export function deleteAssets(ids: number[]): {
     deleted++
   }
   return { deleted, failed, pruned: pruneUnlinkedTags(db, affectedTagIds) }
+}
+
+/**
+ * 回收站：批量移入回收站（软删除）。
+ *
+ * 语义：
+ *  - 物理文件从原位置搬进 `<库>/.trash/`（库内同盘 rename；跨盘/占用由 `moveFileSync` 兜底）；
+ *  - 索引行保留，只写 `deleted_at`（删除时间）并把 `rel_path` 指向 `.trash/...`：
+ *    这样原路径立刻空出来（`rel_path` 的 UNIQUE 不再挡新文件），`folder_id` 仍指向原文件夹
+ *    （还原时回原文件夹；文件夹被删时该行会被 `library.deleteFolder` 一并彻底删除）；
+ *  - 标签关联保留、缩略图缓存保留 —— 还原后一切照旧；
+ *  - `.trash` 以点开头，watcher / 对账天然忽略（`importer.isJunkName`），不会把回收站里的文件
+ *    再次索引成素材。
+ *
+ * 事务内**全程同步**（`moveFileSync` 是同步的），与 `moveAssets` 同一条纪律：中间不出现 await。
+ */
+export function trashAssets(ids: number[]): {
+  trashed: number
+  failed: BulkFail[]
+  pruned: Array<{ id: number; name: string }>
+} {
+  const { db, path: libPath } = requireCurrent()
+  const failed: BulkFail[] = []
+  const list = Array.from(new Set((ids ?? []).filter((x) => Number.isInteger(x))))
+  if (!list.length) return { trashed: 0, failed, pruned: [] }
+
+  const ph = list.map(() => '?').join(',')
+  const rows = db
+    .prepare(`SELECT id, name, rel_path FROM assets WHERE id IN (${ph}) AND deleted_at IS NULL`)
+    .all(...list) as Array<{ id: number; name: string; rel_path: string }>
+  if (!rows.length) return { trashed: 0, failed, pruned: [] }
+
+  const trashDir = join(libPath, '.trash')
+  let dirReady = false
+  const now = Date.now()
+  const upd = db.prepare('UPDATE assets SET deleted_at=?, rel_path=?, missing=?, trash_tags=? WHERE id=?')
+  const tagOf = db.prepare('SELECT tag_id FROM asset_tags WHERE asset_id=?')
+  const delTags = db.prepare('DELETE FROM asset_tags WHERE asset_id=?')
+  const affectedTagIds: number[] = []
+  let trashed = 0
+  db.exec('BEGIN')
+  try {
+    for (const row of rows) {
+      try {
+        const src = resolveInLib(libPath, row.rel_path)
+        // 回收站内也用 uniqueName + relPathTaken：磁盘上看不到但索引里占着名的旧行同样会让位成 (1)
+        const trashName = uniqueName(trashDir, row.name, (n) => relPathTaken(db, toRel('.trash', n), row.id))
+        if (!dirReady) {
+          mkdirSync(trashDir, { recursive: true })
+          dirReady = true
+        }
+        const missing = existsSync(src) ? 0 : 1
+        if (!missing) moveFileSync(src, join(trashDir, trashName))
+        // 标签先摘下、id 清单存进 trash_tags：与既有约定一致（摘空的标签自动删除，侧栏不留 0 计数行），
+        // 还原时再按清单把仍存在的标签挂回去
+        const tagIds = (tagOf.all(row.id) as Array<{ tag_id: number }>).map((r) => r.tag_id)
+        if (tagIds.length) {
+          delTags.run(row.id)
+          affectedTagIds.push(...tagIds)
+        }
+        upd.run(now, toRel('.trash', trashName), missing, tagIds.length ? JSON.stringify(tagIds) : null, row.id)
+        trashed++
+      } catch (e) {
+        failed.push({ id: row.id, name: row.name, error: errMsg(e) })
+      }
+    }
+    db.exec('COMMIT')
+  } catch (e) {
+    db.exec('ROLLBACK')
+    throw e
+  }
+  const pruned = affectedTagIds.length ? pruneUnlinkedTags(db, Array.from(new Set(affectedTagIds))) : []
+  return { trashed, failed, pruned }
+}
+
+/**
+ * 从回收站还原：把文件搬回**原文件夹**（`folder_id` 指向的文件夹，跟着它改名/移动走），
+ * 文件名被占用时自动加 ` (n)`（与导入/移动/复制共用 `uniqueName`），清掉 `deleted_at`。
+ *
+ * 原文件夹行不在（被删）时回落「未分类」；回收站里的文件不在了 → 该项失败、不动索引。
+ */
+export function restoreAssets(ids: number[]): { restored: number; failed: BulkFail[] } {
+  const { db, path: libPath } = requireCurrent()
+  const failed: BulkFail[] = []
+  const list = Array.from(new Set((ids ?? []).filter((x) => Number.isInteger(x))))
+  if (!list.length) return { restored: 0, failed }
+
+  const ph = list.map(() => '?').join(',')
+  const rows = db
+    .prepare(`SELECT id, name, rel_path, folder_id, trash_tags FROM assets WHERE id IN (${ph}) AND deleted_at IS NOT NULL`)
+    .all(...list) as Array<{ id: number; name: string; rel_path: string; folder_id: number; trash_tags: string | null }>
+  if (!rows.length) return { restored: 0, failed }
+
+  const upd = db.prepare(
+    'UPDATE assets SET name=?, rel_path=?, folder_id=?, deleted_at=NULL, missing=0, trash_tags=NULL WHERE id=?'
+  )
+  const findFolder = db.prepare('SELECT id, path FROM folders WHERE id=?')
+  const tagExists = db.prepare('SELECT 1 AS x FROM tags WHERE id=?')
+  const insTag = db.prepare('INSERT OR IGNORE INTO asset_tags(asset_id, tag_id) VALUES(?,?)')
+  let restored = 0
+  db.exec('BEGIN')
+  try {
+    for (const row of rows) {
+      try {
+        const src = resolveInLib(libPath, row.rel_path)
+        if (!existsSync(src)) throw new Error('ERR_TRASH_FILE_MISSING')
+        const folder = findFolder.get(row.folder_id) as { id: number; path: string } | undefined
+        const target = folder ?? mkdirRel('未分类')
+        const dirAbs = resolveInLib(libPath, target.path)
+        mkdirSync(dirAbs, { recursive: true })
+        const name = uniqueName(dirAbs, row.name, (n) => relPathTaken(db, toRel(target.path, n), row.id))
+        moveFileSync(src, join(dirAbs, name))
+        upd.run(name, toRel(target.path, name), target.id, row.id)
+        // 还原标签：只恢复「此刻仍然存在」的标签（移入回收站时归零被自动删掉的标签无法复活）
+        if (row.trash_tags) {
+          let ids: unknown
+          try {
+            ids = JSON.parse(row.trash_tags)
+          } catch {
+            ids = null
+          }
+          if (Array.isArray(ids)) {
+            for (const tid of ids) {
+              if (typeof tid === 'number' && Number.isInteger(tid) && tagExists.get(tid)) insTag.run(row.id, tid)
+            }
+          }
+        }
+        restored++
+      } catch (e) {
+        failed.push({ id: row.id, name: row.name, error: errMsg(e) })
+      }
+    }
+    db.exec('COMMIT')
+  } catch (e) {
+    db.exec('ROLLBACK')
+    throw e
+  }
+  return { restored, failed }
+}
+
+/**
+ * 清空回收站：把回收站里的素材**彻底删除**（磁盘文件 + 索引 + 缓存 + 归零标签）。
+ * 复用 `deleteAssets`（那条路径本来就支持回收站里的行：它们的 rel_path 指向 `.trash/...`），
+ * 按批分块避免超大批量撞 SQLite 变量上限。
+ */
+export function emptyTrash(): { deleted: number; failed: BulkFail[]; pruned: Array<{ id: number; name: string }> } {
+  const { db } = requireCurrent()
+  const ids = (db.prepare('SELECT id FROM assets WHERE deleted_at IS NOT NULL ORDER BY deleted_at').all() as Array<{
+    id: number
+  }>).map((r) => r.id)
+  let deleted = 0
+  const failed: BulkFail[] = []
+  const pruned: Array<{ id: number; name: string }> = []
+  for (let i = 0; i < ids.length; i += 500) {
+    const r = deleteAssets(ids.slice(i, i + 500))
+    deleted += r.deleted
+    failed.push(...r.failed)
+    pruned.push(...r.pruned)
+  }
+  return { deleted, failed, pruned }
 }
 
 /**
@@ -805,7 +991,7 @@ function assetAbsPath(id: number): string {
   const { db, path: libPath } = requireCurrent()
   const row = db.prepare('SELECT rel_path FROM assets WHERE id=?').get(id) as { rel_path: string } | undefined
   if (!row) throw new Error('ERR_ASSET_NOT_FOUND')
-  const abs = join(libPath, ...row.rel_path.split('/'))
+  const abs = resolveInLib(libPath, row.rel_path)
   if (!existsSync(abs)) throw new Error('ERR_ASSET_MISSING')
   return abs
 }
@@ -846,18 +1032,31 @@ export function revealAsset(id: number): { revealed: boolean } {
  * `health.libraryUsage`，那里同样排除 missing，因为死文件不占磁盘）。两套口径各自有名字，
  * 不要互相借。
  */
-export function counts(): { total: number; byFolder: Record<string, number>; byTag: Record<string, number> } {
+export function counts(): {
+  total: number
+  byFolder: Record<string, number>
+  byTag: Record<string, number>
+  trashed: number
+} {
   const { db } = requireCurrent()
-  const total = (db.prepare('SELECT count(*) AS c FROM assets').get() as { c: number }).c
+  const total = (db.prepare('SELECT count(*) AS c FROM assets WHERE deleted_at IS NULL').get() as { c: number }).c
+  const trashed = (db.prepare('SELECT count(*) AS c FROM assets WHERE deleted_at IS NOT NULL').get() as { c: number }).c
   const byFolder: Record<string, number> = {}
-  for (const r of db.prepare('SELECT folder_id AS f, count(*) AS c FROM assets GROUP BY folder_id').all() as Array<{ f: number; c: number }>) {
+  for (const r of db
+    .prepare('SELECT folder_id AS f, count(*) AS c FROM assets WHERE deleted_at IS NULL GROUP BY folder_id')
+    .all() as Array<{ f: number; c: number }>) {
     byFolder[String(r.f)] = r.c
   }
   const byTag: Record<string, number> = {}
-  for (const r of db.prepare('SELECT tag_id AS t, count(*) AS c FROM asset_tags GROUP BY tag_id').all() as Array<{ t: number; c: number }>) {
+  // 标签计数只算正常素材（回收站里的行仍挂着标签，但对侧栏不可见，不能把计数撑大）
+  for (const r of db
+    .prepare(
+      'SELECT at.tag_id AS t, count(*) AS c FROM asset_tags at JOIN assets a ON a.id = at.asset_id WHERE a.deleted_at IS NULL GROUP BY at.tag_id'
+    )
+    .all() as Array<{ t: number; c: number }>) {
     byTag[String(r.t)] = r.c
   }
-  return { total, byFolder, byTag }
+  return { total, byFolder, byTag, trashed }
 }
 
 /**
@@ -894,7 +1093,14 @@ export async function exportAssets(
 
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]
-    const src = join(libPath, ...r.rel_path.split('/'))
+    let src: string
+    try {
+      src = resolveInLib(libPath, r.rel_path)
+    } catch (e) {
+      failed.push({ name: r.name, error: String((e as Error).message ?? e) })
+      onProgress?.(i + 1, rows.length)
+      continue
+    }
     try {
       if (!existsSync(src)) {
         failed.push({ name: r.name, error: 'ERR_FILE_MISSING' })

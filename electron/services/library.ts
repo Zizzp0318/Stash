@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, rmSync, chmodSync, lstatSync, readdirSync } from 'fs'
+import { existsSync, mkdirSync, rmSync, chmodSync, lstatSync, readdirSync, unlinkSync } from 'fs'
 import { rm } from 'fs/promises'
 import { join, dirname, basename, relative, isAbsolute, resolve } from 'path'
 import { openDatabase, SCHEMA_VERSION, type DB } from './db'
 import { addRecentLibrary, listRecentLibraries, removeRecentLibrary } from './config'
-import { isThumbHash, subtreeOfPath, validateName } from './paths'
+import { isThumbHash, resolveInLib, subtreeOfPath, validateName } from './paths'
 import { isBusyRenameError, renameWithRetry } from './fsutil'
 import { uniqueName } from './naming'
 import {
@@ -77,8 +77,17 @@ export function closeCurrent(): void {
 }
 
 export function createLibrary({ name, parentDir }: { name: string; parentDir: string }): LibraryInfo {
-  if (!name || /[\\/:*?"<>|]/.test(name)) throw new Error('ERR_INVALID_NAME')
-  const libPath = resolve(join(parentDir, name))
+  // ⚠️ 名字校验必须走 paths.validateName（空 / `.` / `..` / 非法字符 / 保留设备名 / 尾点尾空格）。
+  // 以前这里自写了一条 `/[\\/:*?"<>|]/` 正则，挡不住 `..`：`resolve(join(parentDir, '..'))`
+  // 会把库建到上级目录，并顺手 mkdir `.thumbs`、写 `.stash` —— 越过用户选定的目录边界。
+  if (typeof name !== 'string' || !name.trim()) throw new Error('ERR_INVALID_NAME')
+  const libName = validateName(name)
+  if (typeof parentDir !== 'string' || !parentDir.trim() || !isAbsolute(parentDir)) throw new Error('ERR_INVALID_NAME')
+  const parent = resolve(parentDir)
+  const libPath = resolve(join(parent, libName))
+  // 兜底：即使将来 validateName 放宽，也绝不允许库落到 parentDir 之外
+  const rel = relative(parent, libPath)
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('ERR_INVALID_NAME')
   if (existsSync(join(libPath, '.stash'))) throw new Error('ERR_LIBRARY_EXISTS')
   mkdirSync(join(libPath, '.thumbs'), { recursive: true })
   const db = openDatabase(join(libPath, '.stash'))
@@ -87,10 +96,10 @@ export function createLibrary({ name, parentDir }: { name: string; parentDir: st
   // 这里再显式 WRITE 一遍是刻意为之：把「建库 = 当前版本」这条不变量钉在创建路径上，
   // 不依赖 openDatabase 的内部实现细节。meta.value 是 TEXT，所以要 String()。
   db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)").run(String(SCHEMA_VERSION))
-  db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('library_name',?)").run(name)
+  db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('library_name',?)").run(libName)
   db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('created_at',?)").run(String(now))
   setCurrent(db, libPath)
-  return { path: libPath, name }
+  return { path: libPath, name: libName }
 }
 
 export function openLibrary(target: string): LibraryInfo {
@@ -151,17 +160,8 @@ export function validateFolderName(raw: string): string {
   return validateName(raw)
 }
 
-/**
- * 库内相对路径 → 绝对路径，并做越界校验。
- * 用 path.relative 而不是 startsWith：库路径可能是正斜杠，与 join 产出的反斜杠永不相等。
- */
-function resolveInLib(libPath: string, relPath: string): string {
-  const parts = relPath.split(/[\\/]+/).filter(Boolean)
-  const abs = join(libPath, ...parts)
-  const rel = relative(libPath, abs)
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('ERR_OUTSIDE_LIBRARY')
-  return abs
-}
+// 库内相对路径 → 绝对路径的越界校验统一在 `paths.resolveInLib`（全仓唯一安全闸，
+// 本文件与 preview/assets/thumbs/compress/health/genmeta 共用同一份实现）。
 
 /**
  * 取某文件夹及其整棵子树的 folders 行。
@@ -779,7 +779,12 @@ function markMissingOnDisk(db: DB, libPath: string, rootPath: string): number {
   let marked = 0
   for (const r of rows) {
     if (!ids.has(r.id)) continue
-    if (existsSync(join(libPath, ...r.rel_path.split('/')))) continue
+    // 越界的 rel_path 按「磁盘上不存在」处理（不能拿它去 existsSync 库外文件）
+    try {
+      if (existsSync(resolveInLib(libPath, r.rel_path))) continue
+    } catch {
+      /* ERR_OUTSIDE_LIBRARY → 落到下面标 missing */
+    }
     marked += Number(stmt.run(r.id).changes)
   }
   return marked
@@ -878,6 +883,12 @@ async function deleteFolderUnlocked(
       .prepare(`SELECT id, content_hash FROM assets WHERE folder_id IN (${ph})`)
       .all(...subIds) as Array<{ id: number; content_hash: string | null }>
 
+    // 回收站里「原属这棵子树」的素材：索引行会随下面的 DELETE 一起删掉，
+    // 但它们的物理文件在 `.trash/`（不在被 rmTree 删的目录里），必须单独清掉，否则留下孤儿文件
+    const trashedRows = db
+      .prepare(`SELECT id, rel_path FROM assets WHERE folder_id IN (${ph}) AND deleted_at IS NOT NULL`)
+      .all(...subIds) as Array<{ id: number; rel_path: string }>
+
     // 空标签清理的候选集：这些素材当前挂着的标签。**必须在 DELETE 之前取**，
     // 删完 asset_tags 就一起没了，事后无从知道该检查哪些标签
     const affectedTagIds = (
@@ -897,6 +908,16 @@ async function deleteFolderUnlocked(
     } catch (e) {
       db.exec('ROLLBACK')
       throw e
+    }
+
+    // 回收站文件清理（库内 `.trash/`，尽力而为；删不掉只是留个孤儿文件，不影响删除结果）
+    for (const t of trashedRows) {
+      try {
+        const trashAbs = resolveInLib(libPath, t.rel_path)
+        if (existsSync(trashAbs)) unlinkSync(trashAbs)
+      } catch {
+        /* ignore */
+      }
     }
 
     // 缩略图缓存：hash 校验通过（同时防目录穿越）且已无任何素材引用时才删

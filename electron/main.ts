@@ -1,6 +1,7 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, shell, Tray, Menu, nativeImage, nativeTheme } from 'electron'
 import { spawn } from 'child_process'
 import { join, dirname } from 'path'
+import { pathToFileURL } from 'url'
 import { existsSync, readFileSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, unlinkSync, appendFileSync } from 'fs'
 import { tmpdir } from 'os'
 import * as librarySvc from './services/library'
@@ -17,6 +18,7 @@ import * as healthSvc from './services/health'
 import { setThumbsBytesNotifier } from './services/usage'
 import * as genmetaSvc from './services/genmeta'
 import * as compressSvc from './services/compress'
+import * as similarSvc from './services/similar'
 import * as updateSvc from './services/update'
 /*
  * ⚠️ 17 套冒烟模块**一律走 `import()` 动态加载**，不许再写成顶层静态 import。
@@ -234,8 +236,10 @@ function forgetLibrary(target: string): { removed: boolean } {
 }
 
 // stash://thumb/{hash}/{size}.webp —— 缩略图自定义协议（需在 app ready 前注册）
+// ⚠️ 刻意**不开** `bypassCSP`：CSP（index.html）里已显式列出 `img-src ... stash:` / `media-src ... stash:`，
+// 够用；开了 bypassCSP 反而让 CSP 对 stash 资源整体失效（多一个无谓的豁免面）。
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'stash', privileges: { standard: true, secure: true, supportFetchAPI: true, bypassCSP: true, stream: true } }
+  { scheme: 'stash', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }
 ])
 
 // ==================== GPU 进程起不来时的自救 ====================
@@ -495,6 +499,43 @@ function bootstrap(): void {
     return resolvedTheme() === 'light' ? '#E8E4DC' : '#0D0D0E'
   }
 
+  /**
+   * 该导航目标是否就是「本应用自己的页面」。
+   *
+   * 以前只判 `url.startsWith('file://')` / `startsWith(devUrl)` —— 太宽：
+   *   · 打包后任何 `file://` 都被放行 → 渲染层一旦被注入，`location = 'file:///C:/...'`
+   *     就能把窗口导航到任意本地文件（而且此时页面仍带着 preload 的 `window.stash`）；
+   *   · dev 下 `startsWith('http://localhost:5173')` 也能被 `http://localhost:5173.evil.com` 骗过。
+   * 现在按解析后的 URL 精确比对：dev = 同 origin + 同路径；打包 = 同 file 路径（忽略 `?theme=` / hash，
+   * Windows 路径大小写不敏感）。
+   */
+  function isAllowedInternalNavigation(rawUrl: string): boolean {
+    let u: URL
+    try {
+      u = new URL(rawUrl)
+    } catch {
+      return false
+    }
+    const normPath = (p: string): string => {
+      const s = p.replace(/\/+$/, '')
+      return s === '' ? '/' : s
+    }
+    const devUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devUrl) {
+      let d: URL
+      try {
+        d = new URL(devUrl)
+      } catch {
+        return false
+      }
+      return u.origin === d.origin && normPath(u.pathname) === normPath(d.pathname)
+    }
+    if (u.protocol !== 'file:') return false
+    const entry = pathToFileURL(join(__dirname, '../renderer/index.html'))
+    const normFile = (p: string): string => decodeURIComponent(p).replace(/\\/g, '/').toLowerCase()
+    return u.host.toLowerCase() === entry.host.toLowerCase() && normFile(u.pathname) === normFile(entry.pathname)
+  }
+
   function createWindow(): BrowserWindow {
     const w = new BrowserWindow({
       width: 1280,
@@ -641,9 +682,7 @@ function bootstrap(): void {
     // 把文件拖进窗口时，Chromium 默认会「导航到该文件」——整个应用会被替换成一张图片。
     // 渲染层已经 preventDefault 了 drop，这里再兜一层：任何非本应用页面的跳转直接拦掉。
     w.webContents.on('will-navigate', (e, url) => {
-      const devUrl = process.env['ELECTRON_RENDERER_URL']
-      const allowed = devUrl ? url.startsWith(devUrl) : url.startsWith('file://')
-      if (!allowed) e.preventDefault()
+      if (!isAllowedInternalNavigation(url)) e.preventDefault()
     })
 
     /*
@@ -904,6 +943,12 @@ function bootstrap(): void {
     ipcMain.handle('asset:move', (_e, { ids, folderId }) =>
       wrap(() => withPumpsPaused(() => assetsSvc.moveAssets(ids, folderId))))
     ipcMain.handle('asset:delete', (_e, { ids }) => wrap(() => assetsSvc.deleteAssets(ids)))
+    // 回收站：移入（软删除）/ 还原 / 清空
+    ipcMain.handle('asset:trash', (_e, { ids }) => wrap(() => assetsSvc.trashAssets(ids)))
+    ipcMain.handle('asset:restore', (_e, { ids }) => wrap(() => assetsSvc.restoreAssets(ids)))
+    ipcMain.handle('asset:empty-trash', () => wrap(() => assetsSvc.emptyTrash()))
+    // 重复 / 相似图片扫描（按 pHash / dHash 指纹聚类，结果只在渲染层会话内保存）
+    ipcMain.handle('similar:scan', () => wrap(() => similarSvc.scan()))
     ipcMain.handle('asset:rename', (_e, { id, name }) => wrap(() => assetsSvc.renameAsset(id, name)))
     /** 库内复制：在目标文件夹生成一份保留评分/喜欢/备注/标签的副本 */
     ipcMain.handle('asset:copy', (_e, { ids, folderId }) => wrap(() => assetsSvc.copyAssets(ids ?? [], folderId ?? null)))
@@ -1293,6 +1338,13 @@ function bootstrap(): void {
     if (process.argv.includes('--smoke-search')) {
       win.webContents.once('did-finish-load', () => {
         void import('./services/smoke-search').then((m) => m.runSmokeSearch(win))
+      })
+    }
+
+    // 相似图冒烟：指纹回填 / 分组判定 / 弹窗交互 / 移入回收站与撤销
+    if (process.argv.includes('--smoke-similar')) {
+      win.webContents.once('did-finish-load', () => {
+        void import('./services/smoke-similar').then((m) => m.runSmokeSimilar(win))
       })
     }
 

@@ -7,7 +7,16 @@ import { useLibraryStore } from '../stores/library'
 
 const assets = useAssetStore()
 const lib = useLibraryStore()
-const emit = defineEmits<{ (e: 'move'): void; (e: 'remove'): void; (e: 'compress'): void }>()
+const emit = defineEmits<{
+  (e: 'move'): void
+  (e: 'remove'): void
+  (e: 'compress'): void
+  (e: 'restore'): void
+  (e: 'purge'): void
+}>()
+
+/** 回收站视图：批量条只给「还原 / 彻底删除」，不暴露评分/打标/压缩/移动这些普通素材操作 */
+const inTrash = computed(() => assets.query.trash)
 
 // 悬停时预览评分（不影响已选中的公共评分）
 const hoverStar = ref(0)
@@ -223,6 +232,24 @@ const starOn = (n: number): boolean => n <= (hoverStar.value || assets.selectedR
       <span class="bb-count">已选 <b>{{ assets.selectedCount }}</b> 项</span>
       <span class="bb-div"></span>
 
+      <!-- 回收站视图：只保留「还原 / 彻底删除」 -->
+      <template v-if="inTrash">
+        <button class="bb-btn" data-bb-restore @click="emit('restore')">
+          <svg viewBox="0 0 13 13" fill="none">
+            <path d="M2.6 6.2a3.9 3.9 0 1 1 1.1 2.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" />
+            <path d="M2.2 3.4v2.9h2.9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          还原
+        </button>
+        <button class="bb-btn danger" data-bb-purge @click="emit('purge')">
+          <svg viewBox="0 0 13 13" fill="none">
+            <path d="M2.4 3.6h8.2M5.1 3.6V2.4h2.8v1.2M3.4 3.6l.5 7h5.2l.5-7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          彻底删除
+        </button>
+      </template>
+
+      <template v-else>
       <div class="bb-rate">
         <span class="bb-mini">评分</span>
         <svg
@@ -332,6 +359,7 @@ const starOn = (n: number): boolean => n <= (hoverStar.value || assets.selectedR
         </svg>
         删除
       </button>
+      </template>
 
       <span class="bb-div"></span>
       <button class="bb-btn ghost" @click="assets.clearSelection()">取消选择</button>

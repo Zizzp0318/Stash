@@ -29,10 +29,16 @@ export const useLibraryStore = defineStore('library', () => {
   const info = ref<LibInfo | null>(null)
   const folders = ref<FolderRow[]>([])
   const tags = ref<TagRow[]>([])
-  const counts = ref<{ total: number; byFolder: Record<string, number>; byTag: Record<string, number> }>({
+  const counts = ref<{
+    total: number
+    byFolder: Record<string, number>
+    byTag: Record<string, number>
+    trashed: number
+  }>({
     total: 0,
     byFolder: {},
-    byTag: {}
+    byTag: {},
+    trashed: 0
   })
   const recent = ref<LibInfo[]>([])
 
@@ -414,8 +420,12 @@ export const useLibraryStore = defineStore('library', () => {
     info.value = null
     folders.value = []
     tags.value = []
-    counts.value = { total: 0, byFolder: {}, byTag: {} }
+    counts.value = { total: 0, byFolder: {}, byTag: {}, trashed: 0 }
     collapsed.value = []
+    // ⚠️ 必须收尾开库引导态：关库时可能仍在 booting 窗口内（开库的收尾是 App 等首屏数据到齐才做的，
+    // 用户/调用方中途关库时它永远不会触发）→ `booting` 留着 true 会让 BootOverlay 常驻盖住欢迎页，
+    // 整层拦截点击（表现为「回到欢迎页后点关闭按钮没反应」）。
+    finishBoot()
     await loadRecent()
   }
 
@@ -438,8 +448,10 @@ export const useLibraryStore = defineStore('library', () => {
       info.value = null
       folders.value = []
       tags.value = []
-      counts.value = { total: 0, byFolder: {}, byTag: {} }
+      counts.value = { total: 0, byFolder: {}, byTag: {}, trashed: 0 }
       collapsed.value = []
+      // 同 closeLibrary：移除当前库同样要把开库引导态收干净，别让 BootOverlay 留在欢迎页上
+      finishBoot()
     }
     await loadRecent()
     return null

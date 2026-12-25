@@ -4,6 +4,7 @@ import { heart, folderIcon } from '@/data/mock'
 import { useLibraryStore } from '../stores/library'
 import { useAssetStore, CARD_FIELDS, VIEW_ZOOM_MIN, VIEW_ZOOM_MAX } from '../stores/assets'
 import { useSettingsStore } from '../stores/settings'
+import { useSimilarStore } from '../stores/similar'
 import { fmtSize, fmtDate, fmtCount, fmtDuration } from '../utils/format'
 import {
   anchorRestore,
@@ -18,10 +19,22 @@ import type { StashAssetRow, StashVsDebug } from '../env'
 import BatchBar from './BatchBar.vue'
 import CompressDialog from './CompressDialog.vue'
 import PreviewStage from './preview/PreviewStage.vue'
+import SimilarModal from './SimilarModal.vue'
 
 const lib = useLibraryStore()
 const assets = useAssetStore()
 const settings = useSettingsStore()
+const similar = useSimilarStore()
+
+// 相似图：换库清空；开库完成（booting 结束）后静默预热一次，只为让工具栏按钮的角标尽早出现
+watch(
+  () => [lib.info?.path ?? null, lib.booting] as const,
+  ([p, booting], old) => {
+    if (old && old[0] !== p) similar.reset()
+    if (p && !booting) similar.hydrate()
+  },
+  { immediate: true }
+)
 
 /**
  * 当前视图（瀑布 / 列表）。
@@ -34,7 +47,9 @@ const view = computed({
 })
 
 // 上下文标题
+const inTrash = computed(() => assets.query.trash === true)
 const title = computed(() => {
+  if (inTrash.value) return '回收站'
   if (assets.query.tagId != null) {
     return lib.tags.find((t) => t.id === assets.query.tagId)?.name ?? '标签'
   }
@@ -54,6 +69,7 @@ const title = computed(() => {
  * 侧栏文件夹计数走同一个函数，删除确认弹窗也是。
  */
 const scopeTotal = computed(() => {
+  if (inTrash.value) return lib.counts.trashed
   if (assets.query.folderId != null) {
     const f = lib.folderById.get(assets.query.folderId)
     return f ? lib.subtreeCount(f) : 0
@@ -321,7 +337,8 @@ function metaText(it: StashAssetRow): string {
     if (d) parts.push(d)
   }
   if (assets.cardFields.size) parts.push(fmtSize(it.size))
-  if (assets.cardFields.time) parts.push(fmtDate(it.imported_at))
+  // 回收站里「时间」显示删除时间（比导入时间更符合此时的信息需求）
+  if (assets.cardFields.time) parts.push(fmtDate(inTrash.value && it.deleted_at ? it.deleted_at : it.imported_at))
   return parts.join(' · ')
 }
 
@@ -936,6 +953,7 @@ watch(
  */
 watch(
   () => [
+    assets.query.trash,
     assets.query.folderId,
     assets.query.tagId,
     assets.query.type,
@@ -1181,7 +1199,8 @@ function onGridPointerMove(e: MouseEvent): void {
     if (Math.abs(e.clientX - st.x) < DRAG_THRESHOLD && Math.abs(e.clientY - st.y) < DRAG_THRESHOLD) return
     // 起点在卡片上、且没按 Ctrl → 拖素材去文件夹；
     // 其余情况（空白处拖动、Ctrl+拖动）仍是框选，与既有交互保持一致
-    if (st.onCard && !st.additive && st.cardId != null) {
+    // 回收站里的卡片不允许拖去文件夹（那会把 `.trash` 里的文件搬回正常目录，绕过还原逻辑）
+    if (st.onCard && !st.additive && st.cardId != null && !inTrash.value) {
       dragMode = 'move'
       startMoveDrag(st.cardId)
     } else {
@@ -1666,6 +1685,9 @@ function closeRename(): void {
 const moveOpen = ref(false)
 const moveTarget = ref<number | null>(null)
 const deleteOpen = ref(false)
+/** 回收站：彻底删除选中项 / 清空回收站 的确认弹窗 */
+const purgeOpen = ref(false)
+const emptyTrashOpen = ref(false)
 
 const moveRows = computed(() =>
   lib.folders
@@ -1711,7 +1733,35 @@ async function confirmMove(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   deleteOpen.value = false
   closeMenu()
-  await assets.bulkDelete()
+  // 右键菜单的确认块复用同一个入口：普通视图 = 移入回收站；回收站视图 = 彻底删除
+  if (inTrash.value) await assets.bulkPurge()
+  else await assets.bulkDelete()
+}
+
+// —— 回收站操作 ——
+function menuRestore(): void {
+  closeMenu()
+  void assets.bulkRestore()
+}
+
+function openPurgeDialog(): void {
+  closeMenu()
+  purgeOpen.value = true
+}
+
+async function confirmPurge(): Promise<void> {
+  purgeOpen.value = false
+  closeMenu()
+  await assets.bulkPurge()
+}
+
+function openEmptyTrash(): void {
+  emptyTrashOpen.value = true
+}
+
+async function confirmEmptyTrash(): Promise<void> {
+  emptyTrashOpen.value = false
+  await assets.emptyTrash()
 }
 
 // ==================== 全局按键 / 点击 ====================
@@ -1734,6 +1784,7 @@ function onKeyDown(e: KeyboardEvent): void {
     }
     if (k === 'v') {
       e.preventDefault()
+      if (inTrash.value) return // 回收站里不粘贴导入（落点会是隐藏的「未分类」）
       void assets.pasteInto(assets.query.folderId)
       return
     }
@@ -1801,6 +1852,7 @@ async function onDrop(e: DragEvent): Promise<void> {
   dropActive.value = false
   if (!hasFiles(e)) return
   e.preventDefault()
+  if (inTrash.value) return // 回收站视图不接受拖入导入
   const files = Array.from(e.dataTransfer?.files ?? [])
   // Electron 32 起 File.path 已移除，路径只能从 webUtils 拿
   const paths = files.map((f) => window.stash.pathForFile(f)).filter(Boolean)
@@ -1895,11 +1947,27 @@ function uninstallVsDebug(): void {
         </span>
         <div class="toolbar-actions">
           <!--
+            查找重复：打开「重复与相似图片」弹窗（见 SimilarModal.vue）。
+            角标 = 本次会话里还没处理的重复组数；没扫过 / 没有重复时不显示。
+          -->
+          <button
+            v-if="!inTrash"
+            type="button"
+            class="dup-entry"
+            data-dup-entry
+            title="扫描重复与相似图片（按感知指纹）"
+            @click="similar.openModal()"
+          >
+            <svg viewBox="0 0 16 16" fill="none"><rect x="1.8" y="4.4" width="8.6" height="8.6" rx="2.2" stroke="currentColor" stroke-width="1.3" /><path d="M5.6 4.4V3.8A1.4 1.4 0 0 1 7 2.4h5.6a1.4 1.4 0 0 1 1.4 1.4V9.4a1.4 1.4 0 0 1-1.4 1.4h-.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /></svg>
+            查找重复
+            <span v-if="similar.pendingGroups > 0" class="dup-badge" data-dup-badge>{{ similar.pendingGroups }}</span>
+          </button>
+          <!--
             「导入」= 下拉触发器。点开有「导入文件 / 导入文件夹」两项。
             `.import-wrap` 自己带 `-webkit-app-region: no-drag`（外壳是无边框窗口，
             祖先一旦是拖拽区，弹层里的点击会被当成拖窗口而点不动）。
           -->
-          <div class="import-wrap" :class="{ open: importMenuOpen }">
+          <div v-if="!inTrash" class="import-wrap" :class="{ open: importMenuOpen }">
             <button
               class="import-btn"
               title="导入文件或文件夹到当前文件夹"
@@ -1922,6 +1990,16 @@ function uninstallVsDebug(): void {
               </button>
             </div>
           </div>
+          <!-- 回收站视图：清空回收站（彻底删除，二次确认） -->
+          <button
+            v-if="inTrash && lib.counts.trashed > 0"
+            class="w-btn small danger"
+            data-empty-trash
+            title="彻底删除回收站中的全部素材"
+            @click="openEmptyTrash"
+          >
+            清空回收站
+          </button>
           <div class="viewtoggle">
             <button :class="{ on: view === 'masonry' }" title="瀑布视图" @click="view = 'masonry'">
               <svg viewBox="0 0 14 14" fill="currentColor"><rect x="1.6" y="1.6" width="4.6" height="6.6" rx="1.2" /><rect x="7.8" y="1.6" width="4.6" height="4.2" rx="1.2" /><rect x="1.6" y="9.8" width="4.6" height="2.6" rx="1.2" /><rect x="7.8" y="7.4" width="4.6" height="5" rx="1.2" /></svg>
@@ -2202,7 +2280,11 @@ function uninstallVsDebug(): void {
            这一小段 `loading` 也是 false —— 不加这条就会先闪一下「暂无素材」再出内容
            （录屏里看到的就是：左栏已换成新库、中栏写着「暂无素材」、半秒后素材冒出来）。 -->
       <div v-if="!assets.items.length && !assets.loading && !lib.booting" class="empty">
-        <template v-if="filtering">
+        <template v-if="inTrash && !filtering">
+          <p>回收站是空的</p>
+          <p class="empty-sub">删除的素材会先移到这里，可随时还原或彻底删除</p>
+        </template>
+        <template v-else-if="filtering">
           <p>没有匹配的素材</p>
           <p class="empty-sub">已应用 {{ assets.activeFilterCount }} 个筛选条件，试试放宽或清除</p>
           <button class="w-btn small" @click="clearAllFilters">清除筛选</button>
@@ -2246,11 +2328,20 @@ function uninstallVsDebug(): void {
       </button>
     </Transition>
 
+    <!-- 重复 / 相似图片弹窗（工具栏「查找重复」打开；内部 Teleport 到 body） -->
+    <SimilarModal />
+
     <!-- 中栏放大预览浮层（双击素材打开；方案 A：覆盖中栏、压暗网格） -->
     <PreviewStage v-if="assets.previewId != null" />
 
     <!-- 底部悬浮条 -->
-    <BatchBar @move="openMoveDialog" @remove="openDeleteDialog" @compress="openCompressDialog" />
+    <BatchBar
+      @move="openMoveDialog"
+      @remove="openDeleteDialog"
+      @compress="openCompressDialog"
+      @restore="assets.bulkRestore()"
+      @purge="openPurgeDialog"
+    />
 
     <!-- 压缩对话框（不可逆：原地替换原文件） -->
     <Teleport to="body">
@@ -2348,9 +2439,36 @@ function uninstallVsDebug(): void {
         @contextmenu.prevent
       >
         <div class="ctx-head">
-          {{ assets.selectedCount > 1 ? `已选 ${assets.selectedCount} 项` : '素材操作' }}
+          {{ assets.selectedCount > 1 ? `已选 ${assets.selectedCount} 项` : inTrash ? '回收站' : '素材操作' }}
         </div>
 
+        <!-- 回收站视图：只给「还原 / 彻底删除」 -->
+        <template v-if="inTrash">
+          <button class="ctx-item" data-ctx="restore" title="还原到原文件夹" @click="menuRestore">
+            <svg viewBox="0 0 13 13" fill="none">
+              <path d="M2.6 6.2a3.9 3.9 0 1 1 1.1 2.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" />
+              <path d="M2.2 3.4v2.9h2.9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            还原
+          </button>
+          <div class="ctx-sep"></div>
+          <template v-if="!menuConfirm">
+            <button class="ctx-item danger" data-ctx="purge" @click="openMenuConfirm">
+              <svg viewBox="0 0 13 13" fill="none">
+                <path d="M2.4 3.6h8.2M5.1 3.6V2.4h2.8v1.2M3.4 3.6l.5 7h5.2l.5-7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              彻底删除
+            </button>
+          </template>
+          <div v-else class="ctx-confirm">
+            <p class="ctx-confirm-text">彻底删除选中的 {{ assets.selectedCount }} 项？</p>
+            <p class="ctx-confirm-sub">从磁盘永久删除，不可恢复</p>
+            <button class="ctx-confirm-btn danger-strong" @click="confirmDelete">彻底删除</button>
+            <button class="ctx-confirm-btn" @click="menuConfirm = false">取消</button>
+          </div>
+        </template>
+
+        <template v-else>
         <div class="ctx-row">
           <span class="ctx-label">评分</span>
           <div class="ctx-stars" @mouseleave="menuHoverStar = 0">
@@ -2496,10 +2614,11 @@ function uninstallVsDebug(): void {
         </template>
         <div v-else class="ctx-confirm">
           <p class="ctx-confirm-text">删除选中的 {{ assets.selectedCount }} 项？</p>
-          <p class="ctx-confirm-sub">直接从磁盘删除，不可恢复</p>
+          <p class="ctx-confirm-sub">移入回收站，可还原或彻底删除</p>
           <button class="ctx-confirm-btn danger-strong" @click="confirmDelete">删除</button>
           <button class="ctx-confirm-btn" @click="menuConfirm = false">取消</button>
         </div>
+        </template>
       </div>
     </Teleport>
 
@@ -2530,19 +2649,53 @@ function uninstallVsDebug(): void {
       </div>
     </Teleport>
 
-    <!-- 删除确认弹窗 -->
+    <!-- 删除确认弹窗（移入回收站） -->
     <Teleport to="body">
       <div v-if="deleteOpen" class="modal-mask" @click.self="deleteOpen = false">
         <div class="modal">
           <div class="modal-title">删除 {{ assets.selectedCount }} 项素材？</div>
           <div class="modal-body">
             <p class="modal-text">
-              将从磁盘上<b>直接删除</b>文件与索引记录，<b>没有回收站，无法恢复</b>。
+              将移入<b>回收站</b>（文件会搬到库内 <code>.trash</code> 目录），可随时还原或彻底删除。
             </p>
           </div>
           <div class="modal-foot">
             <button class="w-btn" @click="deleteOpen = false">取消</button>
-            <button class="w-btn danger-strong" @click="confirmDelete">删除</button>
+            <button class="w-btn danger-strong" @click="confirmDelete">移入回收站</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 回收站：彻底删除选中项 / 清空回收站 的确认弹窗 -->
+    <Teleport to="body">
+      <div v-if="purgeOpen" class="modal-mask" @click.self="purgeOpen = false">
+        <div class="modal">
+          <div class="modal-title">彻底删除 {{ assets.selectedCount }} 项素材？</div>
+          <div class="modal-body">
+            <p class="modal-text">
+              将从磁盘上<b>永久删除</b>，<b>不可恢复</b>。
+            </p>
+          </div>
+          <div class="modal-foot">
+            <button class="w-btn" @click="purgeOpen = false">取消</button>
+            <button class="w-btn danger-strong" data-purge-ok @click="confirmPurge">彻底删除</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+    <Teleport to="body">
+      <div v-if="emptyTrashOpen" class="modal-mask" @click.self="emptyTrashOpen = false">
+        <div class="modal">
+          <div class="modal-title">清空回收站？</div>
+          <div class="modal-body">
+            <p class="modal-text">
+              将永久删除回收站中的 <b>{{ lib.counts.trashed }}</b> 项素材及其索引记录，<b>不可恢复</b>。
+            </p>
+          </div>
+          <div class="modal-foot">
+            <button class="w-btn" @click="emptyTrashOpen = false">取消</button>
+            <button class="w-btn danger-strong" data-empty-trash-ok @click="confirmEmptyTrash">清空回收站</button>
           </div>
         </div>
       </div>

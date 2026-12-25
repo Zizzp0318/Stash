@@ -60,6 +60,8 @@ export const useAssetStore = defineStore('assets', () => {
     rating: 0,
     fav: false,
     keyword: '',
+    /** 回收站视图（侧栏「回收站」）：true 时只看已删除素材 */
+    trash: false,
     sort: 'imported_at',
     order: 'desc'
   })
@@ -274,6 +276,7 @@ export const useAssetStore = defineStore('assets', () => {
     query.rating = 0
     query.fav = false
     query.keyword = ''
+    query.trash = false
     query.sort = 'imported_at'
     query.order = 'desc'
     items.value = []
@@ -295,7 +298,8 @@ export const useAssetStore = defineStore('assets', () => {
    * 但传出去会让「同一次浏览的查询对象长什么样」变得不一致（调试时容易被误导）。
    * 刻意写成普通函数而不是 `computed`：store setup 内部拿到的是 ref，`...ref` 展开是空的。
    */
-  const deepOpt = (): { folderDeep?: boolean } => (query.folderId != null ? { folderDeep: true } : {})
+  const deepOpt = (): { folderDeep?: boolean } =>
+    !query.trash && query.folderId != null ? { folderDeep: true } : {}
 
   /**
    * 重新拉取当前查询的列表。
@@ -631,20 +635,20 @@ export const useAssetStore = defineStore('assets', () => {
     return false
   }
 
-  /** 批量删除：直接真删除，不可恢复（无回收站；调用方必须先做二次确认） */
+  /** 批量删除：**移入回收站**（软删除，可还原；调用方必须先做二次确认） */
   async function bulkDelete(): Promise<void> {
     const ids = selectedIds.value.slice()
     if (!ids.length) return
-    const r = await window.stash.asset.remove(ids)
+    const r = await window.stash.asset.trash(ids)
     if (!r.ok) {
-      notify('error', `删除失败：${r.error}`)
+      notify('error', `移入回收站失败：${r.error}`)
       return
     }
-    const deleted = r.data?.deleted ?? 0
+    const trashed = r.data?.trashed ?? 0
     const failed = r.data?.failed ?? []
     clearSelection()
     const lib = useLibraryStore()
-    // 删素材会让挂在它身上的标签归零。先清掉指向这些标签的筛选，再刷新
+    // 移入回收站时会先摘下标签：归零的标签照常自删（与旧删除一致）→ 先清掉指向它的筛选再刷新
     const pruned = r.data?.pruned
     dropPrunedTagFilter(pruned)
     await lib.loadMeta()
@@ -652,8 +656,92 @@ export const useAssetStore = defineStore('assets', () => {
     await refresh({ keepDepth: true })
     const note = prunedNote(pruned)
     const tail = note ? `；${note}` : ''
-    if (failed.length) notify('error', `${deleted} 项已删除，${failed.length} 项失败（${failed[0].name}：${failed[0].error}）${tail}`)
-    else notify('info', `已删除 ${deleted} 项（已从磁盘移除，不可恢复）${tail}`)
+    if (failed.length) notify('error', `${trashed} 项已移入回收站，${failed.length} 项失败（${failed[0].name}：${failed[0].error}）${tail}`)
+    else notify('info', `已移入回收站 ${trashed} 项（可在回收站还原）${tail}`)
+  }
+
+  /** 进入回收站视图：清掉文件夹/标签/筛选定位，只看已删除的素材 */
+  async function enterTrash(): Promise<void> {
+    query.trash = true
+    query.folderId = null
+    query.tagId = null
+    query.type = null
+    query.rating = 0
+    query.fav = false
+    query.keyword = ''
+    clearSelection()
+    await refresh()
+  }
+
+  /** 退出回收站（回到所有素材） */
+  async function exitTrash(): Promise<void> {
+    query.trash = false
+    clearSelection()
+    await refresh()
+  }
+
+  /** 从回收站还原选中素材到原文件夹（原名被占自动加序号） */
+  async function bulkRestore(): Promise<void> {
+    const ids = selectedIds.value.slice()
+    if (!ids.length) return
+    const r = await window.stash.asset.restore(ids)
+    if (!r.ok) {
+      notify('error', `还原失败：${r.error}`)
+      return
+    }
+    const restored = r.data?.restored ?? 0
+    const failed = r.data?.failed ?? []
+    clearSelection()
+    const lib = useLibraryStore()
+    await lib.loadMeta()
+    await refresh({ keepDepth: true })
+    if (failed.length) notify('error', `${restored} 项已还原，${failed.length} 项失败（${failed[0].name}：${failed[0].error}）`)
+    else notify('info', `已还原 ${restored} 项`)
+  }
+
+  /** 彻底删除（回收站视图用）：从磁盘永久删除选中项，不可恢复 */
+  async function bulkPurge(): Promise<void> {
+    const ids = selectedIds.value.slice()
+    if (!ids.length) return
+    const r = await window.stash.asset.remove(ids)
+    if (!r.ok) {
+      notify('error', `彻底删除失败：${r.error}`)
+      return
+    }
+    const deleted = r.data?.deleted ?? 0
+    const failed = r.data?.failed ?? []
+    clearSelection()
+    const lib = useLibraryStore()
+    // 彻底删除会让挂在素材上的标签归零 —— 先清掉指向这些标签的筛选，再刷新
+    const pruned = r.data?.pruned
+    dropPrunedTagFilter(pruned)
+    await lib.loadMeta()
+    await refresh({ keepDepth: true })
+    const note = prunedNote(pruned)
+    const tail = note ? `；${note}` : ''
+    if (failed.length) notify('error', `${deleted} 项已彻底删除，${failed.length} 项失败（${failed[0].name}：${failed[0].error}）${tail}`)
+    else notify('info', `已彻底删除 ${deleted} 项（不可恢复）${tail}`)
+  }
+
+  /** 清空回收站：彻底删除回收站里的全部素材，不可恢复 */
+  async function emptyTrash(): Promise<void> {
+    const r = await window.stash.asset.emptyTrash()
+    if (!r.ok) {
+      notify('error', `清空回收站失败：${r.error}`)
+      return
+    }
+    const deleted = r.data?.deleted ?? 0
+    const failed = r.data?.failed ?? []
+    const pruned = r.data?.pruned
+    clearSelection()
+    const lib = useLibraryStore()
+    dropPrunedTagFilter(pruned)
+    await lib.loadMeta()
+    await refresh()
+    const note = prunedNote(pruned)
+    const tail = note ? `；${note}` : ''
+    if (failed.length) notify('error', `已清空 ${deleted} 项，${failed.length} 项失败（${failed[0].name}：${failed[0].error}）${tail}`)
+    else notify('info', `回收站已清空（${deleted} 项已彻底删除）${tail}`)
   }
 
   /**
@@ -856,6 +944,7 @@ export const useAssetStore = defineStore('assets', () => {
     activeFilterCount, clearFilters,
     refresh, loadMore, select, loadDetail, toggleSelect, selectMany, clearSelection,
     dragIds, dragOverFolderId, dragOriginFolderId, beginDragMove, setDragOver, endDragMove,
+    enterTrash, exitTrash, bulkRestore, bulkPurge, emptyTrash,
     patchLocal, saveNote, copySelection, pasteInto, bulkRate, bulkFav, bulkMove, bulkDelete, reset,
     bulkTag, selectedTagCounts,
     prunedNote, dropPrunedTagFilter

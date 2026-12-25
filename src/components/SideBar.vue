@@ -54,7 +54,7 @@ const folderRows = computed(() =>
     }))
 )
 
-const noFilter = computed(() => assets.query.folderId == null && assets.query.tagId == null)
+const noFilter = computed(() => assets.query.folderId == null && assets.query.tagId == null && !assets.query.trash)
 
 /**
  * 文件夹计数的悬停解释。
@@ -67,21 +67,29 @@ function folderCountTitle(f: { count: number; own: number }): string {
 }
 
 async function pickFolder(f: FolderRow): Promise<void> {
+  assets.query.trash = false
   assets.query.folderId = f.id
   assets.query.tagId = null
   await assets.refresh()
 }
 
 async function pickAll(): Promise<void> {
+  assets.query.trash = false
   assets.query.folderId = null
   assets.query.tagId = null
   await assets.refresh()
 }
 
 async function pickTag(id: number): Promise<void> {
+  assets.query.trash = false
   assets.query.tagId = id
   assets.query.folderId = null
   await assets.refresh()
+}
+
+/** 回收站：清掉文件夹/标签/筛选定位，只看已删除素材（store 里的 enterTrash 统一收口） */
+async function pickTrash(): Promise<void> {
+  await assets.enterTrash()
 }
 
 // ==================== 拖动文件夹（连同整棵子树）到另一个文件夹 ====================
@@ -953,6 +961,20 @@ onBeforeUnmount(() => {
             <path d="M1.4 5h11.2" stroke="currentColor" stroke-width="1.2" />
           </svg>
           所有素材 <span class="n">{{ fmtCount(lib.counts.total) }}</span>
+        </div>
+        <!-- 回收站：紧贴「所有素材」下面。删除的素材先落到这里，可还原或彻底删除 -->
+        <div
+          class="side-item"
+          :class="{ active: assets.query.trash }"
+          data-side-trash
+          title="已删除的素材（可还原或彻底删除）"
+          @click="pickTrash"
+        >
+          <svg viewBox="0 0 14 14" fill="none">
+            <path d="M2.4 4h9.2M5.4 4V2.7h3.2V4M3.6 4l.5 7.1h5.8l.5-7.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M5.7 6.2v3.2M8.3 6.2v3.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+          </svg>
+          回收站 <span class="n" data-trash-count>{{ fmtCount(lib.counts.trashed) }}</span>
         </div>
       </div>
 

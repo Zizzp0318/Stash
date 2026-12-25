@@ -9,7 +9,7 @@
 import { readdirSync, rmSync, statSync } from 'fs'
 import { join } from 'path'
 import { requireCurrent, getLibrary, pruneUnlinkedTags } from './library'
-import { isThumbHash } from './paths'
+import { isThumbHash, resolveInLib } from './paths'
 import { bumpThumbsBytes, cachedThumbsBytes, recountThumbsBytesAsync } from './usage'
 
 export interface LibraryStats {
@@ -30,10 +30,14 @@ export function libraryStats(): LibraryStats {
   return {
     name: getLibrary()?.name ?? '',
     path,
-    assets: one('SELECT count(*) AS c FROM assets WHERE missing=0'),
-    missingFlagged: one('SELECT count(*) AS c FROM assets WHERE missing=1'),
+    assets: one('SELECT count(*) AS c FROM assets WHERE missing=0 AND deleted_at IS NULL'),
+    missingFlagged: one('SELECT count(*) AS c FROM assets WHERE missing=1 AND deleted_at IS NULL'),
     // size 是导入时记下的原始文件大小，不需要再 stat 一遍
-    bytes: (db.prepare('SELECT coalesce(sum(size),0) AS c FROM assets WHERE missing=0').get() as { c: number }).c
+    bytes: (
+      db.prepare('SELECT coalesce(sum(size),0) AS c FROM assets WHERE missing=0 AND deleted_at IS NULL').get() as {
+        c: number
+      }
+    ).c
   }
 }
 
@@ -106,8 +110,9 @@ export interface ScanResult {
  */
 export function scanMissing(): ScanResult {
   const { db, path } = requireCurrent()
+  // 回收站里的行由回收站自己管理（还原/彻底删除），不参与库体检
   const rows = db
-    .prepare('SELECT id, name, rel_path, missing FROM assets')
+    .prepare('SELECT id, name, rel_path, missing FROM assets WHERE deleted_at IS NULL')
     .all() as Array<{ id: number; name: string; rel_path: string; missing: number }>
 
   const setFlag = db.prepare('UPDATE assets SET missing=? WHERE id=?')
@@ -116,12 +121,12 @@ export function scanMissing(): ScanResult {
   const samples: string[] = []
 
   for (const r of rows) {
-    const abs = join(path, ...r.rel_path.split('/'))
     // statSync 而不是 existsSync：existsSync 对「目录」也返回 true，
     // 同名目录（rel_path 指向目录）会被误判成「文件还在」。
+    // 越界的 rel_path（被构造过的库）由 resolveInLib 抛错 → 同样按「不在磁盘上」统计。
     let ok = false
     try {
-      ok = statSync(abs).isFile()
+      ok = statSync(resolveInLib(path, r.rel_path)).isFile()
     } catch {
       ok = false
     }
@@ -158,7 +163,7 @@ export interface CleanMissingResult {
 export function cleanMissing(): CleanMissingResult {
   const { db, path } = requireCurrent()
   const rows = db
-    .prepare('SELECT id, rel_path, content_hash FROM assets WHERE missing=1')
+    .prepare('SELECT id, rel_path, content_hash FROM assets WHERE missing=1 AND deleted_at IS NULL')
     .all() as Array<{ id: number; rel_path: string; content_hash: string | null }>
 
   const ph = rows.map(() => '?').join(',')
@@ -174,12 +179,12 @@ export function cleanMissing(): CleanMissingResult {
   for (const row of rows) {
     // 落刀前复核：文件又回来了就留下这一行（宁可少删，不可错删）
     try {
-      if (statSync(join(path, ...row.rel_path.split('/'))).isFile()) {
+      if (statSync(resolveInLib(path, row.rel_path)).isFile()) {
         db.prepare('UPDATE assets SET missing=0 WHERE id=?').run(row.id)
         continue
       }
     } catch {
-      /* 确实不在了，继续删 */
+      /* 确实不在了（或 rel_path 越界）→ 继续删这一行 */
     }
     try {
       del.run(row.id)

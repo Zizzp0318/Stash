@@ -1151,6 +1151,35 @@ mark {
 .import-wrap.open .import-btn { box-shadow: 0 0 0 2px var(--accent-soft); }
 
 /*
+ * 工具栏「查找重复」入口（打开 SimilarModal）。
+ * 次强调：accent 淡底 + 描边，不抢「导入」的主色实底；角标显示尚未处理的重复组数。
+ */
+.dup-entry {
+  display: flex; align-items: center; gap: 5px;
+  height: 26px; padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-1);
+  font-size: 12px; font-family: var(--font); font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+.dup-entry:hover {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.dup-entry svg { width: 12px; height: 12px; }
+.dup-badge {
+  min-width: 17px; height: 17px; padding: 0 5px;
+  display: inline-grid; place-items: center;
+  border-radius: 999px;
+  background: var(--accent); color: var(--on-accent);
+  font-size: 10.5px; font-weight: 700; line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+/*
  * 「导入」下拉弹层。
  * ⚠️ `.import-wrap` 与 `.import-menu` 都显式 no-drag：外壳是无边框窗口，
  * 只要祖先落在拖拽区（标题栏 / 欢迎页那一类），弹层里的点击就会被当成「拖动窗口」——菜单项完全点不动。

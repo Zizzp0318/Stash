@@ -24,7 +24,7 @@ import { uniqueName } from './naming'
 import { ensureBatch, orientedDims } from './thumbs'
 import { suppressRel } from './watcher'
 import { scanAssetIfNeeded } from './genmeta'
-import { isThumbHash } from './paths'
+import { isThumbHash, resolveInLib } from './paths'
 
 export type CompressFormat = 'jpeg' | 'webp'
 
@@ -167,7 +167,7 @@ export async function compressAssets(ids: number[], opts: CompressOptions = {}):
 
     // 开工前先把上次失败留下的临时文件扫掉（只删我们自己的命名，且 mtime > 1h）。
     // 用户上一次失败后目录里是会留残渣的 —— 不扫的话它们会一直躺在那儿。
-    for (const d of new Set(rows.map((r) => dirname(join(libPath, ...r.rel_path.split('/')))))) {
+    for (const d of new Set(rows.map((r) => dirname(resolveInLib(libPath, r.rel_path))))) {
       sweepStaleTmp(d)
     }
 
@@ -221,7 +221,8 @@ async function compressOne(row: CompressRow, opts: CompressOptions): Promise<Com
   const quality = Math.min(100, Math.max(1, Math.round(opts.quality ?? 90)))
   const maxEdge = Math.max(0, Math.round(opts.maxEdge ?? 0))
 
-  const abs = join(libPath, ...row.rel_path.split('/'))
+  // rel_path 来自库内 SQLite：越界（`..`）由 resolveInLib 抛错，被上层记为该项失败
+  const abs = resolveInLib(libPath, row.rel_path)
   if (!existsSync(abs)) {
     return { id: row.id, name: row.name, status: 'skipped', reason: '文件不在磁盘上', before: 0, after: 0 }
   }

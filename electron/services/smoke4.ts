@@ -14,7 +14,14 @@ import { join } from 'path'
 import sharp from 'sharp'
 import { unwatchLibrary } from './watcher'
 import { closeCurrent, createLibrary, forgetLibrary, mkdirRel, requireCurrent } from './library'
-import { deleteAssets } from './assets'
+import {
+  counts as svcCounts,
+  deleteAssets,
+  emptyTrash,
+  listAssets,
+  restoreAssets,
+  trashAssets
+} from './assets'
 import { importFiles } from './importer'
 import { makeWaitUntil, type InputModifiers } from './smoke-util'
 
@@ -143,7 +150,9 @@ export async function runSmokeM4(win: BrowserWindow): Promise<void> {
     const src = join(dir, 'src')
     mkdirSync(src)
     const paths: string[] = []
-    for (let i = 0; i < 7; i++) {
+    // 多造一张（8 张）：img-6 用来验「彻底删除」，img-1 用来验回收站链路（移入→还原→清空），
+    // 剩下 6 张留给后面 UI 断言（原口径就是 6 张卡片）
+    for (let i = 0; i < 8; i++) {
       const p = join(src, `img-${i}.png`)
       await sharp({ create: { width: 240 + i * 40, height: 180, channels: 3, background: { r: 30 + i * 30, g: 90, b: 150 } } })
         .png()
@@ -166,6 +175,47 @@ export async function runSmokeM4(win: BrowserWindow): Promise<void> {
         fileGone: !existsSync(join(libPath, ...fbRow.rel_path.split('/'))),
         rowGone: !requireCurrent().db.prepare('SELECT id FROM assets WHERE id=?').get(fbRow.id),
         trashDirCreated: existsSync(join(libPath, '.trash'))
+      }
+    }
+
+    // —— 服务层直调：回收站完整链路（移入 → 计数/列表分流 → 还原 → 再移入 → 清空彻底删除）——
+    {
+      const d = requireCurrent().db
+      const row = d.prepare("SELECT id, name, rel_path FROM assets WHERE name='img-1.png'").get() as
+        | { id: number; name: string; rel_path: string }
+        | undefined
+      if (row) {
+        const before = svcCounts()
+        const t1 = trashAssets([row.id])
+        const trashedRow = d.prepare('SELECT rel_path, deleted_at FROM assets WHERE id=?').get(row.id) as
+          | { rel_path: string; deleted_at: number | null }
+          | undefined
+        const originalGone = !existsSync(join(libPath, ...row.rel_path.split('/')))
+        const trashFileExists = !!trashedRow && existsSync(join(libPath, ...trashedRow.rel_path.split('/')))
+        const mid = svcCounts()
+        const inNormal = listAssets({ keyword: 'img-1.png' }).items.length
+        const inTrash = listAssets({ trash: true, keyword: 'img-1.png' }).items.length
+        const r1 = restoreAssets([row.id])
+        const restoredRow = d.prepare('SELECT rel_path, deleted_at FROM assets WHERE id=?').get(row.id) as
+          | { rel_path: string; deleted_at: number | null }
+          | undefined
+        const restoredDisk = existsSync(join(libPath, ...row.rel_path.split('/')))
+        trashAssets([row.id])
+        const trashRel2 = (d.prepare('SELECT rel_path FROM assets WHERE id=?').get(row.id) as { rel_path: string }).rel_path
+        const e1 = emptyTrash()
+        R.trashService = {
+          trashOk: t1.trashed === 1 && trashedRow?.deleted_at != null && !!trashedRow.rel_path.startsWith('.trash/'),
+          originalGone,
+          trashFileExists,
+          countsShifted: mid.total === before.total - 1 && mid.trashed === before.trashed + 1,
+          hiddenFromNormal: inNormal === 0,
+          visibleInTrash: inTrash === 1,
+          restoreOk: r1.restored === 1 && restoredRow?.deleted_at == null && restoredRow?.rel_path === row.rel_path && restoredDisk,
+          emptyOk:
+            e1.deleted === 1 &&
+            !d.prepare('SELECT id FROM assets WHERE id=?').get(row.id) &&
+            !existsSync(join(libPath, ...trashRel2.split('/')))
+        }
       }
     }
 
@@ -331,7 +381,7 @@ export async function runSmokeM4(win: BrowserWindow): Promise<void> {
         notice: await notice()
       }
 
-      // ⑩ 右键 → 删除（物理删除，不可恢复）
+      // ⑩ 右键 → 删除（移入回收站，可还原）
       cs = await cards()
       const target = cs[0]
       const before = dbRows()
@@ -348,18 +398,49 @@ export async function runSmokeM4(win: BrowserWindow): Promise<void> {
       R.step10_confirmText = await js(`document.querySelector('.ctx-confirm-text')?.textContent.trim() ?? null`)
       await js(`[...document.querySelectorAll('.ctx-confirm-btn')].find(b => b.textContent.trim() === '删除').click()`)
       await sleep(2000)
+      const noticeAfterDelete = await notice()
       const victimFile = join(libPath, ...victim!.rel_path.split('/'))
       const after = dbRows()
+      const victimAfter = requireCurrent().db.prepare('SELECT rel_path, deleted_at FROM assets WHERE id=?').get(target.id) as
+        | { rel_path: string; deleted_at: number | null }
+        | undefined
+      const trashFile = victimAfter ? join(libPath, ...victimAfter.rel_path.split('/')) : ''
+      // 侧栏「回收站」入口：就在「所有素材」下面；点进去能看到刚删的素材
+      const trashSideRaw = (await js(`(() => {
+        const el = document.querySelector('[data-side-trash]')
+        const root = document.querySelector('[data-side-root]')
+        if (!el || !root) return null
+        const er = el.getBoundingClientRect(); const rr = root.getBoundingClientRect()
+        return JSON.stringify({ text: el.textContent.replace(/\\s+/g, ' ').trim(), below: er.top >= rr.bottom - 2 })
+      })()`)) as string | null
+      const trashSide = trashSideRaw ? (JSON.parse(trashSideRaw) as { text: string; below: boolean }) : null
+      await js(`(() => { const el = document.querySelector('[data-side-trash]'); if (el) el.click() })()`)
+      const trashViewShown = await waitUntil(
+        `!!document.querySelector('.masonry-card[data-id="${target.id}"]') && document.querySelector('.toolbar-head h1')?.textContent.trim() === '回收站'`,
+        6000
+      )
+      const trashTitle = (await js(`document.querySelector('.toolbar-head h1')?.textContent.trim() ?? null`)) as string | null
+      // 回「所有素材」，后续步骤继续在正常视图跑
+      await js(`(() => { const el = document.querySelector('[data-side-root]'); if (el) el.click() })()`)
+      const backToAll = await waitUntil(
+        `!document.querySelector('[data-side-trash].active') && !!document.querySelector('.masonry-card')`,
+        6000
+      )
       R.step10_delete = {
         victim: victim!.rel_path,
         fileGone: !existsSync(victimFile),
-        rowGone: !after.some((r) => r.id === target.id),
+        rowKept: !!victimAfter,
+        trashed: victimAfter?.deleted_at != null && !!victimAfter.rel_path.startsWith('.trash/'),
+        trashFileExists: !!trashFile && existsSync(trashFile),
         remaining: after.length,
-        trashDirCreated: existsSync(join(libPath, '.trash')),
-        notice: await notice(),
-        // 素材都删没了，右键菜单必须一起收掉 —— 否则它留在原地写着「删除选中的 N 项？」
-        // （N 已归零），只能点空白处才消失。菜单里其它动作都收过，唯独删除这条漏过。
-        menuGone: !(await js(`!!document.querySelector('.ctx-menu')`))
+        notice: noticeAfterDelete,
+        // 素材删掉之后右键菜单必须一起收掉（不能留在原地写着「删除选中的 0 项」）
+        menuGone: !(await js(`!!document.querySelector('.ctx-menu')`)),
+        sidebarBelowRoot: trashSide?.below === true,
+        sidebarText: trashSide?.text ?? null,
+        trashViewShown,
+        trashTitle,
+        backToAll
       }
 
       // ⑩附加诊断：绕开 UI 直接调服务层，拿到真实错误
@@ -578,7 +659,30 @@ export async function runSmokeM4(win: BrowserWindow): Promise<void> {
     const s5 = R.step5_bulkRate as { allOk: boolean }
     const s6 = R.step6_bulkFav as { allOk: boolean }
     const s7 = R.step7_bulkMove as { relAllInTarget: boolean; filesInTarget: number; selectionCleared: boolean }
-    const s10 = R.step10_delete as { fileGone: boolean; rowGone: boolean; trashDirCreated: boolean; menuGone: boolean }
+    const s10 = R.step10_delete as {
+      fileGone: boolean
+      rowKept: boolean
+      trashed: boolean
+      trashFileExists: boolean
+      menuGone: boolean
+      sidebarBelowRoot: boolean
+      sidebarText: string | null
+      trashViewShown: boolean
+      trashTitle: string | null
+      backToAll: boolean
+    } | undefined
+    const svc = R.trashService as
+      | {
+          trashOk: boolean
+          originalGone: boolean
+          trashFileExists: boolean
+          countsShifted: boolean
+          hiddenFromNormal: boolean
+          visibleInTrash: boolean
+          restoreOk: boolean
+          emptyOk: boolean
+        }
+      | undefined
     const s11 = R.step11_blankClear as { selReady: boolean; cleared: boolean; selectedAfter: number; batchbarGone: boolean }
     const s12 = R.step12_detail as {
       ratingAfterStarClick: number
@@ -620,9 +724,28 @@ export async function runSmokeM4(win: BrowserWindow): Promise<void> {
       offStarColorMatchesDetail:
         !!s4p && !!s8p && s4p.color === s8p.color &&
         (s8p.detailOffColor == null || s8p.color === s8p.detailOffColor),
-      // 删除即物理删除：文件没了、索引行没了，且绝不产生 .trash 回收站目录；
-      // 菜单也必须一起收掉（素材都没了，菜单留在原地写着「删除选中的 0 项」）
-      hardDelete: !!s10?.fileGone && !!s10?.rowGone && s10?.trashDirCreated === false && s10?.menuGone === true,
+      // 删除 = 移入回收站：原位置文件没了、索引行保留且进 .trash、菜单收起；
+      // 侧栏「回收站」紧贴「所有素材」下面，点进去能看到刚删的素材并能回「所有素材」
+      moveToTrash:
+        !!s10?.trashed &&
+        s10?.fileGone === true &&
+        s10?.rowKept === true &&
+        s10?.trashFileExists === true &&
+        s10?.menuGone === true &&
+        s10?.sidebarBelowRoot === true &&
+        s10?.trashViewShown === true &&
+        s10?.trashTitle === '回收站' &&
+        s10?.backToAll === true,
+      // 服务层回收站链路：移入（原文件消失/进 .trash）→ 计数与列表分流 → 还原回原路径 → 清空彻底删除
+      recycleBinService:
+        svc?.trashOk === true &&
+        svc?.originalGone === true &&
+        svc?.trashFileExists === true &&
+        svc?.countsShifted === true &&
+        svc?.hiddenFromNormal === true &&
+        svc?.visibleInTrash === true &&
+        svc?.restoreOk === true &&
+        svc?.emptyOk === true,
       // `selReady`/`cleared` 是两次有界轮询的结果（防假绿闸门，G11）：超时 → 这条明确红，
       // 红因能区分「没先选中（前提不成立）」还是「点空白没清空」
       blankClears: s11?.selReady === true && s11?.cleared === true &&

@@ -1,0 +1,116 @@
+/**
+ * 感知哈希（pHash / dHash）的**纯计算**部分：只吃 32×32 灰度，不依赖 sharp / Electron / DB。
+ *
+ * 指纹在 `thumbs.ts` 里算（复用 `openImageSource` 的 HEIC 解码与 EXIF 摆正），
+ * 相似图匹配在 `similar.ts` 里做 —— 两边共用这里的位运算，保证「算」与「比」口径一致。
+ * 两个哈希都是 64 bit，编码成 16 位小写十六进制（与 `content_hash` 的 20 位区分开，不会混用）。
+ */
+
+const N = 32
+/** 取 DCT 左上角 8×8 低频系数 */
+const LOW = 8
+
+/** cos((2x+1)·u·π / 2N)，u = 0..7。构造一次复用；表很小（8×32 个 double） */
+const COS: Float64Array[] = (() => {
+  const t: Float64Array[] = []
+  for (let u = 0; u < LOW; u++) {
+    const row = new Float64Array(N)
+    for (let x = 0; x < N; x++) row[x] = Math.cos(((2 * x + 1) * u * Math.PI) / (2 * N))
+    t.push(row)
+  }
+  return t
+})()
+
+const HEX16 = /^[0-9a-f]{16}$/
+
+/** 是不是一个合法的 64 位指纹（16 位小写 hex）。拼 SQL / 比较前先过它 */
+export function isHash16(v: unknown): v is string {
+  return typeof v === 'string' && HEX16.test(v)
+}
+
+/**
+ * 32×32 灰度（行优先，单通道 8 bit）→ pHash + dHash。
+ *
+ * - pHash：二维 DCT-II 取左上 8×8 低频，以**去掉 DC 后的 63 个系数的中位数**为阈值二值化
+ *   （DC 远大于其余，混进去会把阈值整体抬高，退化成「除了角落全是 0」）。
+ *   对缩放 / 重压缩 / 轻微调色不敏感。
+ * - dHash：把 32×32 按面积平均缩成 9×8，比较每行相邻两格的灰度大小（64 位梯度）。
+ *   从同一张 32×32 灰度推出来，省掉一次独立解码；对亮度整体变化不敏感。
+ */
+export function perceptualHashes(gray: Uint8Array | Uint8ClampedArray): { phash: string; dhash: string } {
+  if (gray.length < N * N) throw new Error('ERR_GRAY_SIZE')
+
+  // 列方向：A[u][y] = Σ_x gray[y][x] · cos[u][x]
+  const cols = new Float64Array(LOW * N)
+  for (let y = 0; y < N; y++) {
+    const base = y * N
+    for (let u = 0; u < LOW; u++) {
+      const c = COS[u]
+      let s = 0
+      for (let x = 0; x < N; x++) s += gray[base + x] * c[x]
+      cols[u * N + y] = s
+    }
+  }
+  // 行方向：F[u][v] = Σ_y A[u][y] · cos[v][y]
+  const coef = new Float64Array(LOW * LOW)
+  for (let u = 0; u < LOW; u++) {
+    const off = u * N
+    for (let v = 0; v < LOW; v++) {
+      const c = COS[v]
+      let s = 0
+      for (let y = 0; y < N; y++) s += cols[off + y] * c[y]
+      coef[u * LOW + v] = s
+    }
+  }
+  const sorted = Array.prototype.slice.call(coef, 1).sort((a: number, b: number) => a - b)
+  const median = sorted[sorted.length >> 1]
+  let ph = 0n
+  for (let i = 0; i < LOW * LOW; i++) {
+    if (coef[i] > median) ph |= 1n << BigInt(LOW * LOW - 1 - i)
+  }
+
+  // dHash：9×8 面积平均。32 不能被 9 整除，所以按 [floor(c·32/9), floor((c+1)·32/9)) 取列区间
+  const cell = new Float64Array(8 * 9)
+  for (let r = 0; r < 8; r++) {
+    const y0 = r * 4
+    for (let c = 0; c < 9; c++) {
+      const x0 = Math.floor((c * N) / 9)
+      const x1 = Math.floor(((c + 1) * N) / 9)
+      let s = 0
+      let cnt = 0
+      for (let y = y0; y < y0 + 4; y++) {
+        for (let x = x0; x < x1; x++) {
+          s += gray[y * N + x]
+          cnt++
+        }
+      }
+      cell[r * 9 + c] = s / cnt
+    }
+  }
+  let dh = 0n
+  let k = 0
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      if (cell[r * 9 + c + 1] > cell[r * 9 + c]) dh |= 1n << BigInt(63 - k)
+      k++
+    }
+  }
+
+  return {
+    phash: ph.toString(16).padStart(16, '0'),
+    dhash: dh.toString(16).padStart(16, '0')
+  }
+}
+
+/** 两个 64 位指纹的汉明距离（0..64）。入参必须已过 `isHash16`（调用方负责校验 DB 里的脏值） */
+export function hammingHex(a: string, b: string): number {
+  let d = 0
+  for (let i = 0; i < 16; i += 8) {
+    let x = (parseInt(a.slice(i, i + 8), 16) ^ parseInt(b.slice(i, i + 8), 16)) >>> 0
+    x = x - ((x >>> 1) & 0x55555555)
+    x = (x & 0x33333333) + ((x >>> 2) & 0x33333333)
+    const v = (x + (x >>> 4)) & 0x0f0f0f0f
+    d += (v & 0x0f) + ((v >>> 8) & 0x0f) + ((v >>> 16) & 0x0f) + ((v >>> 24) & 0x0f)
+  }
+  return d
+}

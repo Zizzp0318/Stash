@@ -22,7 +22,7 @@ import { spawn } from 'child_process'
 import { decodeHeifToJpeg, isHeifExt } from './heif'
 import { bumpThumbsBytes } from './usage'
 import {
-  createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
   type ReadStream
 } from 'fs'
 import { stat } from 'fs/promises'
@@ -36,7 +36,7 @@ import { getSettings } from './config'
 import { contentHash } from './importer'
 import { requireCurrent } from './library'
 import { ensureBatch } from './thumbs'
-import { isThumbHash } from './paths'
+import { isThumbHash, resolveInLib } from './paths'
 import { MEDIA_SUPPRESS_MS, type MediaHandleGuard } from './handles'
 
 export type PreviewKind = 'image' | 'video' | 'audio' | 'text' | 'file'
@@ -125,9 +125,13 @@ function libPath(): string {
   return requireCurrent().path
 }
 
-/** 库内相对路径 → 绝对路径。rel_path 一律用 `/` 分隔，落盘时按平台拼 */
+/**
+ * 库内相对路径 → 绝对路径。rel_path 一律用 `/` 分隔，落盘时按平台拼。
+ * ⚠️ 走 `paths.resolveInLib` 做越界校验：rel_path 来自库里的 SQLite（库可被拷贝/构造），
+ * 不校验的话 `..` 段能让媒体协议读出库外文件、文本保存写穿到库外。
+ */
 export function absOfRel(relPath: string): string {
-  return join(libPath(), ...relPath.split('/'))
+  return resolveInLib(libPath(), relPath)
 }
 
 /** 按 id 取行；找不到抛 ERR_ASSET_NOT_FOUND（IPC 与协议处理器共用同一种错误码） */
@@ -145,6 +149,8 @@ export function rowOf(id: number): PreviewRow {
  * 否则会命中旧尺寸的缓存、用户看着像「改了没生效」。
  */
 export function derivedAbs(hash: string, ext: string, tag = ''): string {
+  // hash 是要拼进路径的：脏值（`..`）会让 join 归一化到 `.thumbs` 之外，必须先过安全闸
+  if (!isThumbHash(hash)) throw new Error('ERR_BAD_HASH')
   return join(libPath(), '.thumbs', hash, `preview${tag ? `-${tag}` : ''}.${ext}`)
 }
 
@@ -205,6 +211,51 @@ export function probeMedia(abs: string): Promise<MediaProbe> {
       })
     })
   })
+}
+
+// ==================== 探测结果缓存 ====================
+/**
+ * `analyze` 会在每次 `preview:info`、以及 `serveMedia` 的**每个** Range/HEAD 请求里被调用；
+ * 非白名单容器（avi/wmv/flv…）的 `analyze` 要 spawn 一次 `ffmpeg -i`（百毫秒级）。
+ * 播放器拖动进度条会连发多次 Range 请求 —— 没有缓存就是「拖一次 spawn 一串 ffmpeg」。
+ *
+ * 键取 `content_hash`：同一个哈希 = 同一份字节 = 同一份探测结果（成功与失败都是确定的），
+ * 内容被改写后 hash 变、缓存自然失效。无合法 hash 的极端行退回按绝对路径缓存。
+ * 失败也缓存（负缓存）：坏文件不该每次请求都再 spawn 一个注定失败的进程。
+ */
+const PROBE_CACHE_MAX = 128
+const probeCache = new Map<string, MediaProbe | null>()
+
+function probeKeyOf(row: PreviewRow, abs: string): string {
+  return isThumbHash(row.content_hash) ? `h:${row.content_hash}` : `p:${abs}`
+}
+
+function rememberProbe(key: string, value: MediaProbe | null): void {
+  if (probeCache.size >= PROBE_CACHE_MAX) {
+    const oldest = probeCache.keys().next().value
+    if (oldest !== undefined) probeCache.delete(oldest)
+  }
+  probeCache.set(key, value)
+}
+
+async function probeCached(row: PreviewRow, abs: string): Promise<MediaProbe> {
+  const key = probeKeyOf(row, abs)
+  const hit = probeCache.get(key)
+  if (hit !== undefined) {
+    // LRU：命中后挪到队尾
+    probeCache.delete(key)
+    probeCache.set(key, hit)
+    if (hit === null) throw new Error('ERR_PROBE_FAILED')
+    return hit
+  }
+  try {
+    const p = await probeMedia(abs)
+    rememberProbe(key, p)
+    return p
+  } catch (e) {
+    rememberProbe(key, null)
+    throw e
+  }
 }
 
 // ==================== 判定 ====================
@@ -269,7 +320,7 @@ export async function analyze(row: PreviewRow): Promise<PreviewInfo> {
     // HEIC/HEIF 落到下面这条派生路径：由 `heif.decodeHeifToJpeg` 解成 JPEG 中间件再出 webp
     // （Chromium 不认 HEIC，所以**不能**把它们加进 `IMG_NATIVE`）。
     const hash = row.content_hash ?? ''
-    if (!hash) {
+    if (!isThumbHash(hash)) {
       return { ...base, kind: 'image', strategy: 'unsupported', mime: null, reason: '该素材没有内容哈希，无法生成预览' }
     }
     const out = derivedPathFor('image', hash)
@@ -284,7 +335,7 @@ export async function analyze(row: PreviewRow): Promise<PreviewInfo> {
   if (row.type === 'audio') {
     if (AUDIO_NATIVE.has(ext)) return { ...base, kind: 'audio', bytes: size }
     const hash = row.content_hash ?? ''
-    if (!hash) {
+    if (!isThumbHash(hash)) {
       return { ...base, kind: 'audio', strategy: 'unsupported', mime: null, reason: '该素材没有内容哈希，无法生成预览' }
     }
     const out = derivedPathFor('audio', hash)
@@ -299,12 +350,12 @@ export async function analyze(row: PreviewRow): Promise<PreviewInfo> {
   if (row.type === 'video') {
     if (VIDEO_NATIVE.has(ext)) return { ...base, kind: 'video', bytes: size }
     const hash = row.content_hash ?? ''
-    if (!hash) {
+    if (!isThumbHash(hash)) {
       return { ...base, kind: 'video', strategy: 'unsupported', mime: null, reason: '该素材没有内容哈希，无法生成预览' }
     }
     let probe: MediaProbe
     try {
-      probe = await probeMedia(abs)
+      probe = await probeCached(row, abs)
     } catch {
       return { ...base, kind: 'video', strategy: 'unsupported', mime: null, reason: 'ffmpeg 读不出这个文件的编码信息' }
     }
@@ -482,10 +533,11 @@ export async function deriveFor(id: number, onProgress?: (ratio: number) => void
   } else if (info.derive === 'audio') {
     // 探不到时长就只报不确定进度（0），不假装知道
     let totalMs = 0
-    try { totalMs = (await probeMedia(abs)).durationMs } catch { /* ignore */ }
+    try { totalMs = (await probeCached(row, abs)).durationMs } catch { /* ignore */ }
     await deriveAudio(abs, derivedPathFor('audio', hash), (r, t) => onProgress?.(t ? r : 0))
   } else {
-    const probe = await probeMedia(abs)
+    // 走缓存：analyze 刚刚已经探过一次，这里不该再 spawn 一遍 ffmpeg
+    const probe = await probeCached(row, abs)
     await deriveVideo(abs, derivedPathFor(info.derive, hash), info.derive ?? 'transcode', probe, (r) => onProgress?.(r))
   }
   return info.derive
@@ -546,6 +598,20 @@ export interface TextReadResult {
 }
 
 /**
+ * 只读文件开头 `maxBytes` 字节（给超限文本的只读预览用，不把整个大文件读进内存）。
+ */
+function readPrefix(abs: string, maxBytes: number): Buffer {
+  const fd = openSync(abs, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes)
+    const n = readSync(fd, buf, 0, maxBytes, 0)
+    return buf.subarray(0, n)
+  } finally {
+    try { closeSync(fd) } catch { /* ignore */ }
+  }
+}
+
+/**
  * 读文本：先按 UTF-8 严格解码，失败再退 GB18030。
  *
  * **为什么不引 iconv-lite**：WHATWG 的 `TextDecoder` 自带全编码表
@@ -560,6 +626,26 @@ export function readText(id: number): TextReadResult {
   const abs = absOfRel(row.rel_path)
   if (!existsSync(abs)) throw new Error('ERR_ASSET_MISSING')
   const st = statSync(abs)
+  const limit = textMaxBytes()
+  const tooBig = st.size > limit
+
+  /**
+   * ⚠️ 超限文件**绝不能被整读**：以前是先 `readFileSync` + 全量解码，最后才在返回值上标
+   * `tooBig` —— 一个几百 MB 的日志/文本会被完整读进主进程内存并解码，界面直接卡死。
+   * 现在超过上限只读开头 `limit` 字节展示（宽松 UTF-8：截断点可能落在多字节字符中间）。
+   */
+  if (tooBig) {
+    const head = readPrefix(abs, limit)
+    return {
+      text: new TextDecoder('utf-8').decode(head),
+      encoding: 'utf-8',
+      bytes: st.size,
+      mtime: Math.floor(st.mtimeMs),
+      readOnly: true,
+      readOnlyReason: `文件超过 ${Math.round(limit / 1024 / 1024)}MB，为避免卡顿只读（仅显示开头部分）`
+    }
+  }
+
   const buf = readFileSync(abs)
 
   let text = ''
@@ -582,16 +668,13 @@ export function readText(id: number): TextReadResult {
     }
   }
 
-  const tooBig = st.size > textMaxBytes()
   return {
     text,
     encoding,
     bytes: st.size,
     mtime: Math.floor(st.mtimeMs),
-    readOnly: tooBig,
-    readOnlyReason: tooBig
-      ? `文件超过 ${Math.round(textMaxBytes() / 1024 / 1024)}MB，为避免卡顿只读`
-      : null
+    readOnly: false,
+    readOnlyReason: null
   }
 }
 
@@ -1039,6 +1122,12 @@ export async function serveMedia(req: Request, idRaw: string): Promise<Response>
     const head: Record<string, string> = {
       'content-type': mime,
       'accept-ranges': 'bytes',
+      // 拿用户文件原样送出去：禁止浏览器按内容嗅探 MIME（svg 等载体尤其需要）
+      'x-content-type-options': 'nosniff',
+      // svg 原图可能带脚本/外链：作为独立文档打开时也钉死为纯静态
+      ...(mime === 'image/svg+xml'
+        ? { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" }
+        : {}),
       // 原文件可能被重命名/重新导入，派生文件也可能被重新生成；
       // 所以禁用缓存，靠 URL 上的 ?v= 控制版本（与缩略图协议同一套约定）
       'cache-control': 'no-store'
