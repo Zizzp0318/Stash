@@ -14,7 +14,7 @@ import type { DB } from './db'
 import { getSettings } from './config'
 import { isThumbHash, relFromLib, resolveInLib } from './paths'
 import { thumbSinkWhere } from './derived'
-import { perceptualHashes } from './fingerprint'
+import { colorSignature, perceptualHashes } from './fingerprint'
 import { decodeHeifToJpeg, isHeifExt } from './heif'
 import { bumpThumbsBytes } from './usage'
 
@@ -886,29 +886,43 @@ export async function computePalette(abs: string, ext = ''): Promise<string | nu
 }
 
 /**
- * 感知指纹（pHash / dHash）：先按 EXIF 摆正、透明底铺白、转灰度缩到 32×32，
- * 再用 `fingerprint.perceptualHashes` 算两个 64 位指纹。**不在这里写库**，只算。
+ * 感知指纹（pHash / dHash）+ 颜色签名：先按 EXIF 摆正、透明底铺白，缩到 32×32 彩色，
+ * 同一份像素既算两个 64 位灰度指纹，也算 4×4 色块平均 RGB（`chash`）。**不在这里写库**，只算。
  *
- * 调用方是独立检测任务（`similar.ts` 的 `detectAndScan`，点「查找重复」时按当前范围补算），
- * **不再挂在缩略图回填里**：缩略图队列按批慢跑、失败还被拉黑，会把指纹拖成「等指纹」。
+ * 调用方是独立检测任务（`similar.ts` 的 `detectAndScan`，点「查找重复」时按当前范围补算）。
  *
  * 透明底铺白是必须的：直接丢 alpha 时透明 PNG 的 RGB 常是全 0，整图变纯黑，
  * 于是所有透明素材的指纹都一样、被判成一堆重复。
  */
-export async function computePerceptual(abs: string, ext = ''): Promise<{ phash: string; dhash: string } | null> {
+export async function computePerceptual(
+  abs: string,
+  ext = ''
+): Promise<{ phash: string; dhash: string; chash: string } | null> {
   try {
     const { data, info } = await (await openImageSource(abs, ext))
       .rotate()
       .flatten({ background: '#ffffff' })
-      .greyscale()
+      .toColourspace('srgb')
       .resize(32, 32, { fit: 'fill' })
       .raw({ depth: 'uchar' })
       .toBuffer({ resolveWithObject: true })
     if (info.width !== 32 || info.height !== 32) return null
-    const gray = new Uint8Array(32 * 32)
     const ch = info.channels
-    for (let i = 0; i < gray.length; i++) gray[i] = data[i * ch]
-    return perceptualHashes(gray)
+    if (ch < 3) return null
+    const rgb = new Uint8Array(32 * 32 * 3)
+    const gray = new Uint8Array(32 * 32)
+    for (let i = 0; i < 32 * 32; i++) {
+      const r = data[i * ch]
+      const g = data[i * ch + 1]
+      const b = data[i * ch + 2]
+      rgb[i * 3] = r
+      rgb[i * 3 + 1] = g
+      rgb[i * 3 + 2] = b
+      // 与 sharp 的 greyscale 同一套 Rec.601 亮度权重
+      gray[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b)
+    }
+    const { phash, dhash } = perceptualHashes(gray)
+    return { phash, dhash, chash: colorSignature(rgb, 32, 32) }
   } catch {
     return null
   }

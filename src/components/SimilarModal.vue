@@ -35,6 +35,10 @@ const toast = ref<{ text: string; groupId: string | null } | null>(null)
 const broken = ref<Record<number, boolean>>({})
 const detailReady = ref<Record<number, boolean>>({})
 const thumbTick = ref(0)
+/** 补生成后拿到的真实 content_hash（旧库里可能为空/格式不合法，不能直接用 m.hash 拼 URL） */
+const hashFix = ref<Record<number, string>>({})
+/** 已经自动补生成过一次的素材（避免 404 → ensure → 404 死循环） */
+const retried = new Set<number>()
 /** 已经发起过 detail 缩略图生成的素材（避免重复 ensure） */
 const ensured = new Set<number>()
 let toastTimer: number | null = null
@@ -225,12 +229,41 @@ function fmtDay(ts: number): string {
 function thumb(hash: string | null, size: 'grid' | 'detail'): string {
   return assets.thumbUrl(hash, size)
 }
+function srcHash(m: StashSimilarItem): string | null {
+  return hashFix.value[m.id] ?? m.hash
+}
 function cardSrc(m: StashSimilarItem): string {
   if (broken.value[m.id]) return ''
-  return thumb(m.hash, detailReady.value[m.id] ? 'detail' : 'grid')
+  return thumb(srcHash(m), detailReady.value[m.id] ? 'detail' : 'grid')
 }
-function onImgError(id: number): void {
-  if (!broken.value[id]) broken.value = { ...broken.value, [id]: true }
+/**
+ * 缩略图加载失败：旧库常见「.thumbs 里没有这张图 / content_hash 为空或旧格式」，
+ * 与画廊一致地现场补生成一次（thumb.ensure 会从源文件重算并返回真实 hash），拿到后换 URL 重试。
+ * 只有补生成也失败时才标记为「无法预览」。
+ */
+function onImgError(m: StashSimilarItem): void {
+  const id = m.id
+  if (retried.has(id)) {
+    broken.value = { ...broken.value, [id]: true }
+    return
+  }
+  retried.add(id)
+  void (async () => {
+    try {
+      const r = await window.stash.thumb.ensure(id, 'grid')
+      if (r.ok && r.data?.hash) {
+        hashFix.value = { ...hashFix.value, [id]: r.data.hash }
+        const b = { ...broken.value }
+        delete b[id]
+        broken.value = b
+        thumbTick.value++
+        return
+      }
+    } catch {
+      /* 落到底下标记失败 */
+    }
+    broken.value = { ...broken.value, [id]: true }
+  })()
 }
 function resultOf(g: StashSimilarGroup): SimilarResult | null {
   return similar.results[g.id] ?? null
@@ -304,20 +337,53 @@ function setFilter(f: Filter): void {
 async function ensureDetails(g: StashSimilarGroup): Promise<void> {
   let changed = false
   for (const m of g.members) {
-    if (!m.hash || ensured.has(m.id)) continue
+    if (ensured.has(m.id)) continue
     ensured.add(m.id)
     try {
       const r = await window.stash.thumb.ensure(m.id, 'detail')
-      if (r.ok && r.data?.url) {
-        detailReady.value = { ...detailReady.value, [m.id]: true }
+      if (r.ok && r.data?.hash) {
+        // 即便 m.hash 为空/旧格式，这里也能拿到主进程按当前 content_hash 生成的路径
+        hashFix.value = { ...hashFix.value, [m.id]: r.data.hash }
+        if (r.data.url) detailReady.value = { ...detailReady.value, [m.id]: true }
+        if (broken.value[m.id]) {
+          const b = { ...broken.value }
+          delete b[m.id]
+          broken.value = b
+        }
         changed = true
+        continue
       }
     } catch {
       /* 缩略图失败就退回 grid 占位，不打断操作 */
     }
+    // detail 失败且原本没有可用 hash：至少把现有的 grid 补出来，别停在「无法预览」
+    if (!m.hash && !hashFix.value[m.id]) {
+      try {
+        const r2 = await window.stash.thumb.ensure(m.id, 'grid')
+        if (r2.ok && r2.data?.hash) {
+          hashFix.value = { ...hashFix.value, [m.id]: r2.data.hash }
+          changed = true
+        }
+      } catch {
+        /* ignore */
+      }
+    }
   }
   if (changed) thumbTick.value++
 }
+
+// 重新检测 / 切范围后结果整份替换：清掉上一轮的失败与补生成缓存
+watch(
+  () => similar.groups,
+  () => {
+    broken.value = {}
+    detailReady.value = {}
+    hashFix.value = {}
+    retried.clear()
+    ensured.clear()
+    thumbTick.value++
+  }
+)
 
 watch(
   activeGroup,
@@ -708,7 +774,7 @@ onBeforeUnmount(() => {
                           :src="cardSrc(m)"
                           :alt="m.name"
                           draggable="false"
-                          @error="onImgError(m.id)"
+                          @error="onImgError(m)"
                         />
                         <div v-else class="sm-media-fallback">无法预览</div>
                         <span class="sm-side">{{ letter(idx) }}</span>

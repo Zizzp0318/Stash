@@ -75,6 +75,9 @@ export const DERIVED_FIELDS: DerivedField[] = [
   // ② `COPY_COLS` 会带着走——库内复制出来的副本直接继承同一份指纹，不用重算。
   { col: 'phash', producer: 'similar', types: ['image'], pending: null, sink: false, addColumn: 'TEXT' },
   { col: 'dhash', producer: 'similar', types: ['image'], pending: null, sink: false, addColumn: 'TEXT' },
+  // 4×4 色块平均 RGB 颜色签名（96 位 hex）：灰度指纹对「同构图不同配色」无区分力，
+  // 匹配时用来否掉换衣服/换色的候选；同样由独立检测任务写入。
+  { col: 'chash', producer: 'similar', types: ['image'], pending: null, sink: false, addColumn: 'TEXT' },
   {
     col: 'duration_ms',
     producer: 'thumb',

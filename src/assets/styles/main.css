@@ -468,6 +468,10 @@ body.col-resizing * {
   font-variant-numeric: tabular-nums;
 }
 .side-section { margin-bottom: 14px; }
+/* 顶部导航区（所有素材 / 回收站）与下面的「文件夹」之间留一点呼吸；
+ * 两个入口之间也拉开 4px —— 紧贴在一起时 hover 底色连成一片，像一整行两行文字 */
+.side-section.side-nav { margin-bottom: 18px; }
+.side-nav .side-item + .side-item { margin-top: 4px; }
 .side-label {
   font-size: 11px;
   color: var(--text-3);

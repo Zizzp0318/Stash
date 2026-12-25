@@ -32,6 +32,7 @@ const BASE = '构图的底图.png'
 const SMALL = '构图的底图_小图.jpg'
 const MID = '构图的底图_中图.webp'
 const OTHER = '无关插画.png'
+const RECOLOR = '构图的底图_换色.jpg'
 const CORRUPT = '坏图.png'
 const NEAR_NAMES = [BASE, SMALL, MID]
 
@@ -119,10 +120,11 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     deleted_at: number | null
     phash: string | null
     dhash: string | null
+    chash: string | null
   }
   const rowOf = (name: string): Row => {
     const r = D()
-      .prepare('SELECT id, name, rel_path, deleted_at, phash, dhash FROM assets WHERE name=? ORDER BY id LIMIT 1')
+      .prepare('SELECT id, name, rel_path, deleted_at, phash, dhash, chash FROM assets WHERE name=? ORDER BY id LIMIT 1')
       .get(name) as Row | undefined
     if (!r) throw new Error('素材不存在：' + name)
     return r
@@ -144,16 +146,18 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     (g?.members ?? []).map((m) => m.name).slice().sort().join('|')
 
   /** 指纹列现状：NULL=还没检测，''=检测过但解不开（哨兵），16 位 hex=有效指纹 */
-  const fpStats = (): { total: number; nulls: number; sentinel: number; hashes: number } => {
-    const rows = D().prepare("SELECT phash, dhash FROM assets WHERE type='image'").all() as Array<{
+  const fpStats = (): { total: number; nulls: number; sentinel: number; hashes: number; colorHashes: number } => {
+    const rows = D().prepare("SELECT phash, dhash, chash FROM assets WHERE type='image'").all() as Array<{
       phash: string | null
       dhash: string | null
+      chash: string | null
     }>
     return {
       total: rows.length,
-      nulls: rows.filter((r) => r.phash === null || r.dhash === null).length,
+      nulls: rows.filter((r) => r.phash === null || r.dhash === null || r.chash === null).length,
       sentinel: rows.filter((r) => r.phash === '' && r.dhash === '').length,
-      hashes: rows.filter((r) => /^[0-9a-f]{16}$/.test(r.phash ?? '') && /^[0-9a-f]{16}$/.test(r.dhash ?? '')).length
+      hashes: rows.filter((r) => /^[0-9a-f]{16}$/.test(r.phash ?? '') && /^[0-9a-f]{16}$/.test(r.dhash ?? '')).length,
+      colorHashes: rows.filter((r) => /^[0-9a-f]{96}$/.test(r.chash ?? '')).length
     }
   }
 
@@ -179,6 +183,9 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     files.push(join(dir, SMALL))
     await sharp(basePng).resize(480, 360, { fit: 'fill' }).webp({ quality: 70 }).toFile(join(dir, MID))
     files.push(join(dir, MID))
+    // 同构图、只换配色的版本：pHash/dHash 仍很接近，但衣服/配色完全不同 → 颜色签名必须否掉它
+    await sharp(basePng).modulate({ hue: 150, saturation: 1.25 }).jpeg({ quality: 80 }).toFile(join(dir, RECOLOR))
+    files.push(join(dir, RECOLOR))
     await sharp(Buffer.from(SVG_OTHER)).png().toFile(join(dir, OTHER))
     files.push(join(dir, OTHER))
     put(CORRUPT, Buffer.from('this is definitely not a png file, used to test decode failure path'))
@@ -254,6 +261,8 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
         scanned: rAll.scanned, pending: rAll.pending, groups: rAll.groups.length,
         exactNames: namesOf(allExact), nearNames: namesOf(allNear),
         unrelatedNotGrouped: !allNames.includes(OTHER), corruptNotGrouped: !allNames.includes(CORRUPT),
+        recolorNotGrouped: !allNames.includes(RECOLOR),
+        recolorChash: rowOf(RECOLOR).chash !== null,
         fp: fpAfterAll, corruptFp: { phash: corruptRow.phash, dhash: corruptRow.dhash },
         progFirst: progAll[0], progMaxDone: Math.max(0, ...progAll.map((p) => p.done)),
         progTotal: Math.max(0, ...progAll.map((p) => p.total))
@@ -502,16 +511,16 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     const expectedNear = NEAR_NAMES.slice().sort().join('|')
 
     R.checks = {
-      fixtureImported: a.added === 7 && a.rows === 7 && a.movedExact === 2 && a.movedNear === 3,
+      fixtureImported: a.added === 8 && a.rows === 8 && a.movedExact === 2 && a.movedNear === 3,
       // 独立检测：开库后（缩略图回填照跑）也不会自动算指纹、不出现角标
       noAutoFingerprintOnBoot:
-        b.fpAfterBoot?.total === 7 && b.fpAfterBoot?.nulls === 7 && b.fpAfterBoot?.hashes === 0 &&
+        b.fpAfterBoot?.total === 8 && b.fpAfterBoot?.nulls === 8 && b.fpAfterBoot?.hashes === 0 && b.fpAfterBoot?.colorHashes === 0 &&
         b.badgeAbsentBeforeScan === true,
       // 范围=近似组：只算这 3 张、只返回近似组，其余仍为 NULL
       scopeNearDetected:
         c.near?.scanned === 3 && c.near?.pending === 0 && c.near?.groups === 1 &&
         c.near?.kind === 'near' && c.near?.names === expectedNear &&
-        c.near?.fp?.hashes === 3 && c.near?.fp?.nulls === 4 && c.near?.fp?.sentinel === 0,
+        c.near?.fp?.hashes === 3 && c.near?.fp?.nulls === 5 && c.near?.fp?.sentinel === 0 && c.near?.fp?.colorHashes === 3,
       scopeNearProgress:
         c.near?.progFirst?.total === 3 && c.near?.progFirst?.done === 0 && c.near?.progFirst?.phase === 'fingerprint' &&
         c.near?.progMaxDone === 3 && c.near?.progHasGroupPhase === true && c.near?.progLast?.phase === 'done',
@@ -519,18 +528,19 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
       scopeParentSubtree:
         c.parent?.scanned === 2 && c.parent?.pending === 0 && c.parent?.groups === 1 &&
         c.parent?.kind === 'exact' && c.parent?.names === expectedExact &&
-        c.parent?.fp?.hashes === 5 && c.parent?.fp?.nulls === 2 && c.parent?.fp?.sentinel === 0 &&
+        c.parent?.fp?.hashes === 5 && c.parent?.fp?.nulls === 3 && c.parent?.fp?.sentinel === 0 && c.parent?.fp?.colorHashes === 5 &&
         c.parent?.progTotal === 2 && c.parent?.progMaxDone === 2,
       // 全库：补上无关图（参与比对但不入组）+ 坏图（'' 哨兵、不计 pending）
       scopeAllDetected:
-        c.all?.scanned === 6 && c.all?.pending === 0 && c.all?.groups === 2 &&
+        c.all?.scanned === 7 && c.all?.pending === 0 && c.all?.groups === 2 &&
         c.all?.exactNames === expectedExact && c.all?.nearNames === expectedNear &&
         c.all?.unrelatedNotGrouped === true && c.all?.corruptNotGrouped === true &&
-        c.all?.fp?.hashes === 6 && c.all?.fp?.nulls === 0 && c.all?.fp?.sentinel === 1 &&
+        c.all?.recolorNotGrouped === true && c.all?.recolorChash === true &&
+        c.all?.fp?.hashes === 7 && c.all?.fp?.nulls === 0 && c.all?.fp?.sentinel === 1 && c.all?.fp?.colorHashes === 7 &&
         c.all?.corruptFp?.phash === '' && c.all?.corruptFp?.dhash === '' &&
-        c.all?.progTotal === 2 && c.all?.progMaxDone === 2,
+        c.all?.progTotal === 3 && c.all?.progMaxDone === 3,
       scopeAgainNoRecompute:
-        c.allAgain?.scanned === 6 && c.allAgain?.pending === 0 && c.allAgain?.groups === 2 && c.allAgain?.progAllZeroTotal === true,
+        c.allAgain?.scanned === 7 && c.allAgain?.pending === 0 && c.allAgain?.groups === 2 && c.allAgain?.progAllZeroTotal === true,
 
       modalOpensScopedAll:
         dn.opened === true && dn.modalReady === true && dn.listCount0 === 2 && dn.cards0 >= 2 &&
@@ -551,13 +561,13 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
         String(dNear.warn2).includes('再点一次'),
       nearTrashWorked:
         dNear.nearDone === true &&
-        dNear.trashState.counts.total === 4 && dNear.trashState.counts.trashed === 3 &&
+        dNear.trashState.counts.total === 5 && dNear.trashState.counts.trashed === 3 &&
         dNear.trashState.inTrash === true && dNear.trashState.originalsGone === true && dNear.trashState.trashFiles === 3 &&
         dNear.nearPill === '已删 3' && String(dNear.toast1).includes('已移入回收站 3 张'),
       nearAutoAdvancedToNextPending: dNear.afterKind === '字节相同',
       nearToastUndoRestored:
         dNear.undone === true &&
-        dNear.undoState.counts.total === 7 && dNear.undoState.counts.trashed === 0 &&
+        dNear.undoState.counts.total === 8 && dNear.undoState.counts.trashed === 0 &&
         dNear.undoState.restored === true && dNear.undoState.relBack === true &&
         dNear.undoState.filesBack === true && dNear.undoState.trashFiles === 0 &&
         dNear.undoState.activeCards === 3 && dNear.undoState.activeDel === 0,
@@ -568,11 +578,11 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
       singleDeleteFlow:
         dExact.delOne === true && String(dExact.sum1).includes('将删除 B') && dExact.applyOneLabel === '移入回收站 (1)' &&
         dExact.oneDone === true &&
-        dExact.trashState.counts.total === 6 && dExact.trashState.counts.trashed === 1 &&
+        dExact.trashState.counts.total === 7 && dExact.trashState.counts.trashed === 1 &&
         dExact.trashState.moved === true && dExact.trashState.originalGone === true && dExact.trashState.trashFiles === 1,
       singleDeleteUndo:
         dExact.undone === true &&
-        dExact.undoState.counts.total === 7 && dExact.undoState.counts.trashed === 0 &&
+        dExact.undoState.counts.total === 8 && dExact.undoState.counts.trashed === 0 &&
         dExact.undoState.restored === true && dExact.undoState.fileBack === true && dExact.undoState.trashFiles === 0,
 
       keepBothAndRedo:
@@ -583,7 +593,7 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
         dk.allDone === true && String(dk.doneText).includes('全部处理完成') &&
         String(dk.doneText).includes('移入回收站 0 张') &&
         dk.badgeHiddenWhenAllDone === true && dk.closed === true &&
-        dk.countsEnd.total === 7 && dk.countsEnd.trashed === 0,
+        dk.countsEnd.total === 8 && dk.countsEnd.trashed === 0,
 
       // ---- 文件夹范围（UI） ----
       folderNearScope:
@@ -600,7 +610,7 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
       backToAllScopeRescans:
         es.closed2 === true && es.backAllReady === true && es.scopeBackAll?.list === 2 &&
         String(es.scopeBackAll?.sub).includes('所有素材 · 共 2 组') && es.closed3 === true &&
-        es.countsEnd?.total === 7 && es.countsEnd?.trashed === 0,
+        es.countsEnd?.total === 8 && es.countsEnd?.trashed === 0,
 
       noJsErrors: jsErrors.length === 0
     }

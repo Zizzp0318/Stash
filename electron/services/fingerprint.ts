@@ -114,3 +114,73 @@ export function hammingHex(a: string, b: string): number {
   }
   return d
 }
+
+/* ==================== 颜色签名（给「同构图、不同衣服/配色」兜底） ==================== */
+
+/** 颜色签名网格边长（4×4 = 16 个色块） */
+const COLOR_GRID = 4
+/** 每块 RGB 三字节 → 16×3×2 = 96 位小写 hex */
+const COLOR_SIG_LEN = 96
+const COLOR_SIG_RE = /^[0-9a-f]{96}$/
+
+/** 是不是一个合法的颜色签名（96 位小写 hex）。拼 SQL / 比较前先过它 */
+export function isColorSig(v: unknown): v is string {
+  return typeof v === 'string' && COLOR_SIG_RE.test(v)
+}
+
+/**
+ * 32×32（或任意方图）RGB 原始像素 → 4×4 色块平均 RGB 签名（十六进制）。
+ *
+ * 为什么加它：pHash / dHash 都是灰度全局指纹，对「同一影棚背景 + 同一构图、
+ * 但换了完全不同颜色的衣服」几乎没有区分力（低频和轮廓一模一样）。颜色签名把
+ * 16 个位置上的平均色保留下来，换色/换衣服时中心色块会明显偏离，直接否掉候选。
+ */
+export function colorSignature(rgb: Uint8Array | Uint8ClampedArray, width = 32, height = 32): string {
+  if (width <= 0 || height <= 0 || rgb.length < width * height * 3) throw new Error('ERR_RGB_SIZE')
+  const out = new Uint8Array(COLOR_GRID * COLOR_GRID * 3)
+  const bw = width / COLOR_GRID
+  const bh = height / COLOR_GRID
+  let o = 0
+  for (let gy = 0; gy < COLOR_GRID; gy++) {
+    const y0 = Math.floor(gy * bh)
+    const y1 = Math.max(y0 + 1, Math.floor((gy + 1) * bh))
+    for (let gx = 0; gx < COLOR_GRID; gx++) {
+      const x0 = Math.floor(gx * bw)
+      const x1 = Math.max(x0 + 1, Math.floor((gx + 1) * bw))
+      let r = 0
+      let g = 0
+      let b = 0
+      let cnt = 0
+      for (let y = y0; y < y1 && y < height; y++) {
+        for (let x = x0; x < x1 && x < width; x++) {
+          const i = (y * width + x) * 3
+          r += rgb[i]
+          g += rgb[i + 1]
+          b += rgb[i + 2]
+          cnt++
+        }
+      }
+      out[o++] = cnt ? Math.round(r / cnt) : 0
+      out[o++] = cnt ? Math.round(g / cnt) : 0
+      out[o++] = cnt ? Math.round(b / cnt) : 0
+    }
+  }
+  let hex = ''
+  for (let i = 0; i < out.length; i++) hex += out[i].toString(16).padStart(2, '0')
+  return hex
+}
+
+/**
+ * 两个颜色签名的平均通道绝对差（0..255）。入参必须已过 `isColorSig`。
+ * 同一张图缩放 / 重压缩通常 < 6；换一套配色/衣服通常在 20 以上。
+ */
+export function colorDistance(a: string, b: string): number {
+  let sum = 0
+  const len = (COLOR_SIG_LEN / 2) | 0
+  for (let i = 0; i < len; i++) {
+    const va = parseInt(a.slice(i * 2, i * 2 + 2), 16)
+    const vb = parseInt(b.slice(i * 2, i * 2 + 2), 16)
+    sum += Math.abs(va - vb)
+  }
+  return sum / len
+}

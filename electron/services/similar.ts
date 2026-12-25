@@ -8,10 +8,10 @@
  * 两个阶段，**独立于缩略图回填**（不再等后台回填顺带算指纹）：
  *  ① `detectAndScan()`：先给范围内还缺指纹的图片补算 pHash / dHash（并发 3、带进度回调），
  *     解不开的写哨兵空串（`phash=''`）——不再反复重试、也不计入 pending；
- *  ② `scan()`：按指纹聚类。两条线合并成一套并查集分组：
+ *  ② `scan()`：按指纹聚类（精确组当节点，近似做锚点聚类，不再链式传递）：
  *     - **字节相同**：先按 `content_hash` 分桶（只读前 64KB 的弱哈希）→ 桶内用**全文件 SHA-256** 复核；
- *     - **近似重复**：pHash（DCT 低频）+ dHash（梯度）双阈值（≤ 6 且 ≤ 8）；候选把 pHash 切 8 段、
- *       每段 8 bit 建倒排桶（鸽巢保证距离 ≤ 6 的候选不漏）。
+ *     - **近似重复**：pHash（DCT 低频）+ dHash（梯度）双阈值（≤ 6 且 ≤ 8）+ 颜色签名差（≤ 16）；
+ *       候选把 pHash 切 8 段、每段 8 bit 建倒排桶；每个锚点只收与它**直接**满足全部阈值的节点。
  *  分组上限 `MAX_GROUP_MEMBERS`：纯色图 / 连拍可能聚成上百张的巨簇，不返回（`oversized` 计数提示）。
  *
  * 回收站素材（`deleted_at` 非空）与失效素材（`missing=1`）不参与。
@@ -20,12 +20,14 @@ import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { getLibrary, requireCurrent } from './library'
 import { isThumbHash, resolveInLib } from './paths'
-import { hammingHex, isHash16 } from './fingerprint'
+import { colorDistance, hammingHex, isColorSig, isHash16 } from './fingerprint'
 import { computePerceptual } from './thumbs'
 
 /** 近似重复阈值（64 位汉明距离）：标准档。数字与弹窗副标题里展示的保持一致 */
 export const SIMILAR_PHASH_MAX = 6
 export const SIMILAR_DHASH_MAX = 8
+/** 颜色签名平均通道绝对差上限（0..255）：换配色/换衣服的候选在这里被否掉 */
+export const SIMILAR_COLOR_MAX = 16
 /** 超过这么多张的簇不返回（纯色图/连拍会聚成巨簇） */
 const MAX_GROUP_MEMBERS = 50
 /** pHash 切 8 段（每段 8 bit = 2 位 hex）；阈值 6 < 8 → 鸽巢保证候选不漏 */
@@ -104,6 +106,7 @@ interface RawRow {
   content_hash: string | null
   phash: string | null
   dhash: string | null
+  chash: string | null
   imported_at: number
   folder: string | null
 }
@@ -169,7 +172,7 @@ async function computeMissingFingerprints(
     .prepare(
       `${sc.withSql}SELECT a.id, a.rel_path, a.ext FROM assets a
        WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
-         AND (a.phash IS NULL OR a.dhash IS NULL)${sc.whereSql}
+         AND (a.phash IS NULL OR a.dhash IS NULL OR (a.phash <> '' AND a.chash IS NULL))${sc.whereSql}
        ORDER BY a.id`
     )
     .all(...sc.params) as unknown as MissRow[]
@@ -185,9 +188,9 @@ async function computeMissingFingerprints(
   }
 
   const stale = (): boolean => getLibrary()?.path !== libPath
-  const updateOk = db.prepare('UPDATE assets SET phash=?, dhash=? WHERE id=?')
+  const updateOk = db.prepare('UPDATE assets SET phash=?, dhash=?, chash=? WHERE id=?')
   const updateFail = db.prepare(
-    "UPDATE assets SET phash='', dhash='' WHERE id=? AND (phash IS NULL OR dhash IS NULL)"
+    "UPDATE assets SET phash='', dhash='', chash='' WHERE id=? AND (phash IS NULL OR dhash IS NULL OR chash IS NULL)"
   )
   let next = 0
   let done = 0
@@ -197,7 +200,7 @@ async function computeMissingFingerprints(
       if (i >= total) return
       if (stale()) return
       const row = missing[i]
-      let fp: { phash: string; dhash: string } | null = null
+      let fp: { phash: string; dhash: string; chash: string } | null = null
       try {
         fp = await computePerceptual(resolveInLib(libPath, row.rel_path), row.ext)
       } catch {
@@ -205,7 +208,7 @@ async function computeMissingFingerprints(
       }
       if (stale()) return
       try {
-        if (fp) updateOk.run(fp.phash, fp.dhash, row.id)
+        if (fp) updateOk.run(fp.phash, fp.dhash, fp.chash, row.id)
         else updateFail.run(row.id)
       } catch {
         /* 库被关 / 行被并发删除：跳过该项，别让整轮检测炸掉 */
@@ -248,18 +251,19 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
   const rawRows = db
     .prepare(
       `${sc.withSql}SELECT a.id, a.name, a.rel_path, a.size, a.width, a.height, a.ext, a.content_hash,
-              a.phash, a.dhash, a.imported_at, f.path AS folder
+              a.phash, a.dhash, a.chash, a.imported_at, f.path AS folder
        FROM assets a LEFT JOIN folders f ON f.id = a.folder_id
        WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
          AND a.phash IS NOT NULL AND a.dhash IS NOT NULL
+         AND a.chash IS NOT NULL AND a.chash <> ''
          AND a.phash <> '' AND a.dhash <> ''${sc.whereSql}`
     )
     .all(...sc.params) as unknown as RawRow[]
 
-  // 指纹不合法（脏值 / 手改 DB）的行按「待检测」计，不参与比对也不拼进任何 SQL
+  // 指纹不合法（脏值 / 手改 DB / 缺颜色签名的旧行）按「待检测」计，不参与比对也不拼进任何 SQL
   const rows: RawRow[] = []
   for (const r of rawRows) {
-    if (isHash16(r.phash) && isHash16(r.dhash)) rows.push(r)
+    if (isHash16(r.phash) && isHash16(r.dhash) && isColorSig(r.chash)) rows.push(r)
   }
   const invalidCount = rawRows.length - rows.length
 
@@ -267,7 +271,7 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
     .prepare(
       `${sc.withSql}SELECT count(*) AS c FROM assets a
        WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
-         AND (a.phash IS NULL OR a.dhash IS NULL)${sc.whereSql}`
+         AND (a.phash IS NULL OR a.dhash IS NULL OR (a.phash <> '' AND a.chash IS NULL))${sc.whereSql}`
     )
     .get(...sc.params) as { c: number }
   const pending = pendingRow.c + invalidCount
@@ -287,25 +291,7 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
     dhash: r.dhash as string
   }))
 
-  /* ---------------- 并查集 ---------------- */
-  const parent = new Int32Array(n)
-  for (let i = 0; i < n; i++) parent[i] = i
-  const find = (x: number): number => {
-    let r = x
-    while (parent[r] !== r) r = parent[r]
-    let c = x
-    while (parent[c] !== r) {
-      const next = parent[c]
-      parent[c] = r
-      c = next
-    }
-    return r
-  }
-  const union = (a: number, b: number): void => {
-    const ra = find(a)
-    const rb = find(b)
-    if (ra !== rb) parent[rb] = ra
-  }
+  const colorOf = rows.map((r) => r.chash as string)
 
   /* ---------------- ① 字节相同：content_hash 撞桶 + 全文件 SHA-256 复核 ---------------- */
   const byContent = new Map<string, number[]>()
@@ -316,74 +302,101 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
     if (arr) arr.push(i)
     else byContent.set(h, [i])
   }
-  /** 参与过全文件 SHA 校验的成员 → sha（用来判定一个簇是不是「全部字节相同」） */
-  const shaOf = new Map<number, string>()
+  /** 全文件 SHA 相同的行先归成「精确组」：组内每张字节完全一致，后续只当一颗节点参与近似匹配 */
+  const shaGroups = new Map<string, number[]>()
   for (const bucket of byContent.values()) {
     if (bucket.length < 2) continue
-    const bySha = new Map<string, number[]>()
     for (const i of bucket) {
       const sha = fullSha256(libPath, rows[i].rel_path)
       if (!sha) continue
-      shaOf.set(i, sha)
-      const same = bySha.get(sha)
+      const same = shaGroups.get(sha)
       if (same) same.push(i)
-      else bySha.set(sha, [i])
-    }
-    for (const same of bySha.values()) {
-      if (same.length < 2) continue
-      for (let k = 1; k < same.length; k++) union(same[0], same[k])
+      else shaGroups.set(sha, [i])
     }
   }
 
-  /* ---------------- ② 近似重复：pHash 8 段倒排桶 → 双阈值校验 ---------------- */
+  const comps: number[][] = []
+  const compExact: boolean[] = []
+  const compOf = new Int32Array(n).fill(-1)
+  for (const same of shaGroups.values()) {
+    if (same.length < 2) continue
+    const ci = comps.length
+    comps.push(same)
+    compExact.push(true)
+    for (const i of same) compOf[i] = ci
+  }
+  for (let i = 0; i < n; i++) {
+    if (compOf[i] >= 0) continue
+    compOf[i] = comps.length
+    comps.push([i])
+    compExact.push(false)
+  }
+
+  /* ---------------- ② 近似重复：锚点聚类（不再用并查集传递合并） ----------------
+   * 旧做法（并查集单链接）：A~B、B~C 各自满足阈值就把 A/B/C 合成一组，
+   * 一串「同影棚同构图但衣服完全不同」的图会被链成 29 张、最远一对距离 20+。
+   * 现在：每个未分配节点当锚点，只收**与锚点直接满足全部阈值**的节点（星形聚类），
+   * 阈值包含 pHash / dHash 与颜色签名；候选仍从 pHash 8 段倒排桶里取。
+   */
+  const rep = comps.map((members) => members[0])
   const bands: Array<Map<string, number[]>> = []
   for (let b = 0; b < PHASH_BANDS; b++) bands.push(new Map())
-  for (let i = 0; i < n; i++) {
-    const ph = rows[i].phash as string
+  for (let ci = 0; ci < comps.length; ci++) {
+    const ph = rows[rep[ci]].phash as string
     for (let b = 0; b < PHASH_BANDS; b++) {
       const key = ph.slice(b * 2, b * 2 + 2)
       const m = bands[b]
       const arr = m.get(key)
-      if (arr) arr.push(i)
-      else m.set(key, [i])
+      if (arr) arr.push(ci)
+      else m.set(key, [ci])
     }
   }
-  for (let b = 0; b < PHASH_BANDS; b++) {
-    for (const bucket of bands[b].values()) {
-      if (bucket.length < 2) continue
-      for (let x = 0; x < bucket.length; x++) {
-        const i = bucket[x]
-        for (let y = x + 1; y < bucket.length; y++) {
-          const j = bucket[y]
-          if (find(i) === find(j)) continue
-          const pd = hammingHex(rows[i].phash as string, rows[j].phash as string)
-          if (pd > SIMILAR_PHASH_MAX) continue
-          const dd = hammingHex(rows[i].dhash as string, rows[j].dhash as string)
-          if (dd > SIMILAR_DHASH_MAX) continue
-          union(i, j)
-        }
-      }
-    }
+  const matchPair = (i: number, j: number): boolean => {
+    if (hammingHex(rows[i].phash as string, rows[j].phash as string) > SIMILAR_PHASH_MAX) return false
+    if (hammingHex(rows[i].dhash as string, rows[j].dhash as string) > SIMILAR_DHASH_MAX) return false
+    return colorDistance(colorOf[i], colorOf[j]) <= SIMILAR_COLOR_MAX
   }
 
-  /* ---------------- 汇总成分组 ---------------- */
-  const clusters = new Map<number, number[]>()
-  for (let i = 0; i < n; i++) {
-    const r = find(i)
-    const arr = clusters.get(r)
-    if (arr) arr.push(i)
-    else clusters.set(r, [i])
-  }
-
+  const assigned = new Uint8Array(comps.length)
   let oversized = 0
-  const groups: SimilarGroup[] = []
-  for (const slots of clusters.values()) {
-    if (slots.length < 2) continue
-    if (slots.length > MAX_GROUP_MEMBERS) {
+  interface Cluster {
+    slots: number[]
+    /** 全部成员是否字节相同（exact） */
+    exact: boolean
+  }
+  const clusters: Cluster[] = []
+  for (let ci = 0; ci < comps.length; ci++) {
+    if (assigned[ci]) continue
+    if (comps[ci].length > MAX_GROUP_MEMBERS) {
+      assigned[ci] = 1
       oversized++
       continue
     }
+    const seed = rep[ci]
+    const seedPh = rows[seed].phash as string
+    const slots = comps[ci].slice()
+    const included = [ci]
+    const cand = new Set<number>()
+    for (let b = 0; b < PHASH_BANDS; b++) {
+      const bucket = bands[b].get(seedPh.slice(b * 2, b * 2 + 2))
+      if (!bucket) continue
+      for (const cj of bucket) if (cj !== ci && !assigned[cj]) cand.add(cj)
+    }
+    for (const cj of [...cand].sort((a, b) => a - b)) {
+      if (assigned[cj]) continue
+      if (slots.length + comps[cj].length > MAX_GROUP_MEMBERS) continue
+      if (!matchPair(seed, rep[cj])) continue
+      slots.push(...comps[cj])
+      included.push(cj)
+    }
+    for (const cj of included) assigned[cj] = 1
+    if (slots.length < 2) continue
+    clusters.push({ slots, exact: compExact[ci] && included.length === 1 })
+  }
 
+  /* ---------------- 汇总成分组 ---------------- */
+  const groups: SimilarGroup[] = []
+  for (const { slots, exact } of clusters) {
     // 推荐保留排最前：体积大 → 像素多 → 导入早 → id 小
     const sorted = slots.slice().sort((a, b) => {
       const ia = items[a]
@@ -396,42 +409,20 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
       )
     })
 
-    let exact = true
-    const firstSha = shaOf.get(sorted[0])
-    if (!firstSha) exact = false
-    else {
-      for (const s of sorted) {
-        if (shaOf.get(s) !== firstSha) {
-          exact = false
-          break
-        }
-      }
-    }
-
     let pd = 0
     let dd = 0
     let sim = 100
     if (!exact) {
-      let maxPd = 0
-      let maxDd = 0
-      let sumPd = 0
-      let sumDd = 0
-      let pairs = 0
+      // 组内最远一对决定「相似度」，不再拿平均值把差距藏起来
       for (let a = 0; a < sorted.length; a++) {
         for (let b = a + 1; b < sorted.length; b++) {
           const dP = hammingHex(rows[sorted[a]].phash as string, rows[sorted[b]].phash as string)
           const dD = hammingHex(rows[sorted[a]].dhash as string, rows[sorted[b]].dhash as string)
-          if (dP > maxPd) maxPd = dP
-          if (dD > maxDd) maxDd = dD
-          sumPd += dP
-          sumDd += dD
-          pairs++
+          if (dP > pd) pd = dP
+          if (dD > dd) dd = dD
         }
       }
-      pd = maxPd
-      dd = maxDd
-      const avg = pairs > 0 ? (sumPd + sumDd) / pairs : 0
-      sim = Math.max(0, Math.min(99, Math.round(100 - (avg / 128) * 100)))
+      sim = Math.max(0, Math.min(99, Math.round(100 - ((pd + dd) / 128) * 100)))
     }
 
     const members = sorted.map((i) => items[i])

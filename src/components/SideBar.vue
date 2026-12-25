@@ -946,7 +946,7 @@ onBeforeUnmount(() => {
 <template>
   <aside class="sidebar">
     <div class="side-scroll">
-      <div class="side-section">
+      <div class="side-section side-nav">
         <div
           class="side-item"
           :class="{ active: noFilter, 'drop-on': dropTargetId === 'root' }"
