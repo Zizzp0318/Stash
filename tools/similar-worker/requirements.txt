@@ -1,0 +1,6 @@
+torch==2.16.0
+torchvision==0.29.2
+pillow
+numpy
+imagededup==0.3.3.post2
+pyinstaller

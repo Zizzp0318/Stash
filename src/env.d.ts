@@ -671,11 +671,13 @@ export interface StashSimilarItem {
 export interface StashSimilarGroup {
   id: string
   kind: 'exact' | 'near'
-  /** 相似度百分比（字节相同恒 100） */
+  /** 相似度百分比（字节相同恒 100；CNN 模式 = 组内最远一对的余弦相似度 ×100） */
   sim: number
-  /** 组内两两 pHash / dHash 汉明距离的最大值 */
+  /** 组内两两 pHash / dHash 汉明距离的最大值（CNN 模式恒 0） */
   pd: number
   dd: number
+  /** CNN 模式：组内最远一对的余弦相似度（0.9~1） */
+  cos?: number
   /** ≥2 张；推荐保留的排最前 */
   members: StashSimilarItem[]
   /** 推荐保留的 member id */
@@ -684,34 +686,66 @@ export interface StashSimilarGroup {
   reclaim: number
 }
 
+export type StashSimilarMode = 'hash' | 'cnn'
+
 export interface StashSimilarScanResult {
   groups: StashSimilarGroup[]
   /** 参与比对的图片数 */
   scanned: number
-  /** 还没算指纹、本次未参与比对的图片数 */
+  /** 还没算指纹/特征、本次未参与比对的图片数 */
   pending: number
   /** 成员过多被忽略的簇数 */
   oversized: number
   tookMs: number
-  thresholds: { p: number; d: number }
+  /** 本次检测方式 */
+  mode: StashSimilarMode
+  thresholds: { p: number; d: number; cosine?: number }
 }
 
 export interface StashSimilarProgress {
-  /** 已处理的待补指纹图片数 */
+  /** 当前阶段已处理数 */
   done: number
-  /** 本次范围内需要补算指纹的图片总数（0 = 不需要算，直接分组） */
+  /** 当前阶段总数（0 = 不需要算） */
   total: number
-  phase: 'fingerprint' | 'group' | 'done'
+  phase: 'fingerprint' | 'cnn' | 'group' | 'done'
+}
+
+export interface StashSimilarWorkerStatus {
+  installed: boolean
+  version: string | null
+  model: string
+  customDir: boolean
+}
+
+export interface StashSimilarWorkerProgress {
+  phase: 'download' | 'verify' | 'extract' | 'done' | 'error'
+  received?: number
+  total?: number
+  percent?: number
+  error?: string
 }
 
 export interface StashSimilarApi {
   /**
-   * 独立检测重复 / 相似图片：先补算范围内缺失的感知指纹，再分组。
+   * 独立检测重复 / 相似图片：先补算范围内缺失的感知指纹（CNN 模式再补 AI 特征），再分组。
    * `opts.folderId`：null/省略 = 全库（所有素材）；数字 = 该文件夹及子文件夹。
+   * `opts.mode`：hash（默认，快）| cnn（imagededup MobileNetV3 特征，需先安装组件）。
+   * `opts.colorVeto`：CNN 模式下是否用颜色签名否决配色差过大的候选（默认 true）。
    */
-  scan: (opts?: { folderId?: number | null }) => Promise<{ ok: boolean; data?: StashSimilarScanResult; error?: string }>
-  /** 检测进度（补算指纹阶段 done/total） */
+  scan: (opts?: {
+    folderId?: number | null
+    mode?: StashSimilarMode
+    colorVeto?: boolean
+  }) => Promise<{ ok: boolean; data?: StashSimilarScanResult; error?: string }>
+  /** 检测进度（补指纹 / 算特征阶段 done/total） */
   onProgress: (cb: (d: StashSimilarProgress) => void) => () => void
+  /** AI 检测组件状态 */
+  workerStatus: () => Promise<{ ok: boolean; data?: StashSimilarWorkerStatus; error?: string }>
+  /** 下载并安装 AI 检测组件 */
+  installWorker: () => Promise<{ ok: boolean; data?: StashSimilarWorkerStatus | null; error?: string }>
+  /** 从本地 zip 安装 AI 检测组件 */
+  installWorkerFromFile: () => Promise<{ ok: boolean; data?: StashSimilarWorkerStatus | null; error?: string }>
+  onWorkerProgress: (cb: (d: StashSimilarWorkerProgress) => void) => () => void
 }
 
 export interface StashApi {

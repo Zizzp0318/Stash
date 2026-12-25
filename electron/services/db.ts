@@ -144,6 +144,17 @@ CREATE TABLE IF NOT EXISTS asset_tags (
   PRIMARY KEY (asset_id, tag_id)
 );
 CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags(tag_id);
+
+-- AI 相似检测（imagededup CNN）特征缓存：按 content_hash 存，改名/复制共用、内容变即失效
+CREATE TABLE IF NOT EXISTS asset_embeddings (
+  content_hash TEXT NOT NULL,
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  vec BLOB,
+  sig TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (content_hash, model)
+);
 `
 
 export function openDatabase(stashFile: string): DB {

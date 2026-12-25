@@ -19,6 +19,7 @@ import { setThumbsBytesNotifier } from './services/usage'
 import * as genmetaSvc from './services/genmeta'
 import * as compressSvc from './services/compress'
 import * as similarSvc from './services/similar'
+import * as similarCnnSvc from './services/similar-cnn'
 import * as updateSvc from './services/update'
 /*
  * ⚠️ 17 套冒烟模块**一律走 `import()` 动态加载**，不许再写成顶层静态 import。
@@ -948,12 +949,45 @@ function bootstrap(): void {
     ipcMain.handle('asset:restore', (_e, { ids }) => wrap(() => assetsSvc.restoreAssets(ids)))
     ipcMain.handle('asset:empty-trash', () => wrap(() => assetsSvc.emptyTrash()))
     // 重复 / 相似图片检测：按当前范围（folderId=null 全库；数字=该文件夹整棵子树）
-    // 先独立补算缺失指纹（进度经 similar:progress 推给发起窗口），再聚类；结果只在渲染层会话内保存
-    ipcMain.handle('similar:scan', (e, { folderId } = {}) =>
+    // mode='hash' 走感知指纹；mode='cnn' 额外补算 imagededup CNN 特征（组件按需下载）
+    // 进度经 similar:progress 推给发起窗口；结果只在渲染层会话内保存
+    ipcMain.handle('similar:scan', (e, { folderId, mode, colorVeto } = {}) =>
       wrap(() => {
         const fid = typeof folderId === 'number' && Number.isInteger(folderId) ? folderId : null
-        return similarSvc.detectAndScan({ folderId: fid }, (p) => {
-          if (!e.sender.isDestroyed()) e.sender.send('similar:progress', p)
+        const m = mode === 'cnn' ? 'cnn' : 'hash'
+        const veto = colorVeto !== false
+        return similarSvc.detectAndScan(
+          { folderId: fid },
+          {
+            mode: m,
+            colorVeto: veto,
+            onProgress: (p) => {
+              if (!e.sender.isDestroyed()) e.sender.send('similar:progress', p)
+            }
+          }
+        )
+      })
+    )
+    // AI 特征组件状态 / 安装（按需下载 zip → 校验 → 解压到 userData/similar-worker）
+    ipcMain.handle('similar:worker-status', () => wrap(() => similarCnnSvc.workerStatus()))
+    ipcMain.handle('similar:worker-install', (e) =>
+      wrap(() =>
+        similarCnnSvc.installWorker((p) => {
+          if (!e.sender.isDestroyed()) e.sender.send('similar:worker-progress', p)
+        })
+      )
+    )
+    ipcMain.handle('similar:worker-install-file', (e) =>
+      wrap(async () => {
+        const r = await dialog.showOpenDialog(win, {
+          title: '选择 AI 检测组件压缩包',
+          buttonLabel: '安装',
+          filters: [{ name: '组件压缩包', extensions: ['zip'] }],
+          properties: ['openFile']
+        })
+        if (r.canceled || !r.filePaths[0]) return null
+        return similarCnnSvc.installWorkerFromFile(r.filePaths[0], (p) => {
+          if (!e.sender.isDestroyed()) e.sender.send('similar:worker-progress', p)
         })
       })
     )
@@ -1251,6 +1285,12 @@ function bootstrap(): void {
     let forceQuit = false
     app.on('before-quit', () => {
       forceQuit = true
+      // 退出时别把 AI 检测 worker 留在后台
+      try {
+        similarCnnSvc.killActiveWorker()
+      } catch {
+        /* ignore */
+      }
     })
 
     const showMain = (): void => {
@@ -1353,6 +1393,13 @@ function bootstrap(): void {
     if (process.argv.includes('--smoke-similar')) {
       win.webContents.once('did-finish-load', () => {
         void import('./services/smoke-similar').then((m) => m.runSmokeSimilar(win))
+      })
+    }
+
+    // AI 相似检测冒烟（imagededup CNN 特征）：需要 STASH_SIMILAR_WORKER_DIR 指向组件目录，否则只测安装引导
+    if (process.argv.includes('--smoke-similar-cnn')) {
+      win.webContents.once('did-finish-load', () => {
+        void import('./services/smoke-similar-cnn').then((m) => m.runSmokeSimilarCnn(win))
       })
     }
 

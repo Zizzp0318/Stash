@@ -22,6 +22,9 @@ import { getLibrary, requireCurrent } from './library'
 import { isThumbHash, resolveInLib } from './paths'
 import { colorDistance, hammingHex, isColorSig, isHash16 } from './fingerprint'
 import { computePerceptual } from './thumbs'
+import {
+  SIMILAR_CNN_COS, coarsePass, cosine, countMissingCnn, ensureCnnEmbeddings, loadCnnEmbeddings
+} from './similar-cnn'
 
 /** 近似重复阈值（64 位汉明距离）：标准档。数字与弹窗副标题里展示的保持一致 */
 export const SIMILAR_PHASH_MAX = 6
@@ -40,10 +43,13 @@ export interface SimilarScanScope {
   folderId?: number | null
 }
 
+export type SimilarMode = 'hash' | 'cnn'
+
 export interface SimilarProgress {
   done: number
   total: number
-  phase: 'fingerprint' | 'group' | 'done'
+  /** fingerprint = 补感知指纹；cnn = 算 imagededup CNN 特征；group = 比对分组；done = 结束 */
+  phase: 'fingerprint' | 'cnn' | 'group' | 'done'
 }
 
 export interface SimilarItem {
@@ -70,9 +76,11 @@ export interface SimilarGroup {
   kind: 'exact' | 'near'
   /** 相似度百分比（exact 恒 100） */
   sim: number
-  /** 组内两两 pHash / dHash 汉明距离的最大值（exact 恒 0） */
+  /** 组内两两 pHash / dHash 汉明距离的最大值（exact 恒 0；CNN 模式恒 0） */
   pd: number
   dd: number
+  /** CNN 模式：组内最远一对的余弦相似度（0.9~1；exact 恒 1） */
+  cos?: number
   /** ≥2 张，按「推荐保留」在前排序：体积大 → 像素多 → 导入早 → id 小 */
   members: SimilarItem[]
   /** 推荐保留的 member id */
@@ -90,7 +98,9 @@ export interface SimilarScanResult {
   /** 因成员过多被忽略的簇数 */
   oversized: number
   tookMs: number
-  thresholds: { p: number; d: number }
+  /** 本次检测方式 */
+  mode: SimilarMode
+  thresholds: { p: number; d: number; cosine?: number }
 }
 
 type Conn = ReturnType<typeof requireCurrent>
@@ -222,18 +232,34 @@ async function computeMissingFingerprints(
   emit(total, 'group')
 }
 
+export interface SimilarDetectOptions {
+  /** hash = 感知指纹（默认，快）；cnn = imagededup CNN 特征（需要 worker 组件） */
+  mode?: SimilarMode
+  /** CNN 模式下是否用颜色签名否决「配色差太大」的候选（默认开） */
+  colorVeto?: boolean
+  onProgress?: (p: SimilarProgress) => void
+}
+
 /**
- * 独立检测入口（`similar:scan` IPC）：先补齐范围内缺失的指纹，再对同一范围做分组。
- * 进度通过 `onProgress` 回调上报（主进程转成 `similar:progress` 事件）。
+ * 独立检测入口（`similar:scan` IPC）：先补齐范围内缺失的指纹（CNN 模式还要补特征向量），
+ * 再对同一范围做分组。进度通过 `onProgress` 回调上报（主进程转成 `similar:progress` 事件）。
  */
 export async function detectAndScan(
   scope: SimilarScanScope = {},
-  onProgress?: (p: SimilarProgress) => void
+  options?: SimilarDetectOptions | ((p: SimilarProgress) => void)
 ): Promise<SimilarScanResult> {
+  const opts: SimilarDetectOptions = typeof options === 'function' ? { onProgress: options } : options ?? {}
+  const mode = opts.mode === 'cnn' ? 'cnn' : 'hash'
+  const onProgress = opts.onProgress
   const conn = requireCurrent()
   const folderId = normFolderId(scope.folderId)
   await computeMissingFingerprints(conn, folderId, onProgress)
-  const result = scan({ folderId })
+  if (mode === 'cnn') {
+    await ensureCnnEmbeddings(conn, folderId, (p) => {
+      onProgress?.({ done: p.done, total: p.total, phase: 'cnn' })
+    })
+  }
+  const result = scan({ folderId }, { mode, colorVeto: opts.colorVeto })
   if (onProgress) onProgress({ done: 0, total: 0, phase: 'done' })
   return result
 }
@@ -242,7 +268,12 @@ export async function detectAndScan(
  * 只读分组（不发 IPC，供 `detectAndScan` 与冒烟/诊断直接调用）。
  * `scope.folderId` = 文件夹 id 时只比对这棵子树里的图片；省略 = 全库。
  */
-export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
+export function scan(
+  scope: SimilarScanScope = {},
+  opts: { mode?: SimilarMode; colorVeto?: boolean } = {}
+): SimilarScanResult {
+  const mode: SimilarMode = opts.mode === 'cnn' ? 'cnn' : 'hash'
+  const colorVeto = opts.colorVeto !== false
   const t0 = Date.now()
   const { db, path: libPath } = requireCurrent()
   const folderId = normFolderId(scope.folderId)
@@ -274,7 +305,8 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
          AND (a.phash IS NULL OR a.dhash IS NULL OR (a.phash <> '' AND a.chash IS NULL))${sc.whereSql}`
     )
     .get(...sc.params) as { c: number }
-  const pending = pendingRow.c + invalidCount
+  const cnnMissing = mode === 'cnn' ? countMissingCnn(db, folderId) : 0
+  const pending = pendingRow.c + invalidCount + cnnMissing
 
   const n = rows.length
   const items: SimilarItem[] = rows.map((r) => ({
@@ -331,30 +363,77 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
     comps.push([i])
     compExact.push(false)
   }
-
-  /* ---------------- ② 近似重复：锚点聚类（不再用并查集传递合并） ----------------
-   * 旧做法（并查集单链接）：A~B、B~C 各自满足阈值就把 A/B/C 合成一组，
-   * 一串「同影棚同构图但衣服完全不同」的图会被链成 29 张、最远一对距离 20+。
-   * 现在：每个未分配节点当锚点，只收**与锚点直接满足全部阈值**的节点（星形聚类），
-   * 阈值包含 pHash / dHash 与颜色签名；候选仍从 pHash 8 段倒排桶里取。
-   */
   const rep = comps.map((members) => members[0])
-  const bands: Array<Map<string, number[]>> = []
-  for (let b = 0; b < PHASH_BANDS; b++) bands.push(new Map())
-  for (let ci = 0; ci < comps.length; ci++) {
-    const ph = rows[rep[ci]].phash as string
-    for (let b = 0; b < PHASH_BANDS; b++) {
-      const key = ph.slice(b * 2, b * 2 + 2)
-      const m = bands[b]
-      const arr = m.get(key)
-      if (arr) arr.push(ci)
-      else m.set(key, [ci])
-    }
+
+  /* ---------------- ② 近似重复：锚点聚类（不做链式传递） ----------------
+   * 每个未分配节点当锚点，只收**与锚点直接满足全部条件**的节点（星形聚类）。
+   * - hash 模式：pHash ≤ 6 且 dHash ≤ 8 且颜色签名差 ≤ 16（候选从 pHash 8 段倒排桶取）；
+   * - cnn 模式：余弦相似度 ≥ 0.9，颜色否决开启时再要求颜色差 ≤ 16（候选先用 64 位粗筛签名挡掉）。
+   */
+  const emb = mode === 'cnn' ? loadCnnEmbeddings(db, folderId) : null
+  const vecOfSlot = (slot: number): { vec: Float32Array; sig: string | null } | null => {
+    if (!emb) return null
+    const h = rows[slot].content_hash
+    if (!h) return null
+    return emb.get(h) ?? null
   }
-  const matchPair = (i: number, j: number): boolean => {
-    if (hammingHex(rows[i].phash as string, rows[j].phash as string) > SIMILAR_PHASH_MAX) return false
-    if (hammingHex(rows[i].dhash as string, rows[j].dhash as string) > SIMILAR_DHASH_MAX) return false
-    return colorDistance(colorOf[i], colorOf[j]) <= SIMILAR_COLOR_MAX
+  let matchPair: (i: number, j: number) => boolean
+  let candOf: (ci: number) => number[]
+
+  if (mode === 'hash') {
+    const bands: Array<Map<string, number[]>> = []
+    for (let b = 0; b < PHASH_BANDS; b++) bands.push(new Map())
+    for (let ci = 0; ci < comps.length; ci++) {
+      const ph = rows[rep[ci]].phash as string
+      for (let b = 0; b < PHASH_BANDS; b++) {
+        const key = ph.slice(b * 2, b * 2 + 2)
+        const m = bands[b]
+        const arr = m.get(key)
+        if (arr) arr.push(ci)
+        else m.set(key, [ci])
+      }
+    }
+    matchPair = (i: number, j: number): boolean => {
+      if (hammingHex(rows[i].phash as string, rows[j].phash as string) > SIMILAR_PHASH_MAX) return false
+      if (hammingHex(rows[i].dhash as string, rows[j].dhash as string) > SIMILAR_DHASH_MAX) return false
+      return colorDistance(colorOf[i], colorOf[j]) <= SIMILAR_COLOR_MAX
+    }
+    candOf = (ci: number): number[] => {
+      const ph = rows[rep[ci]].phash as string
+      const out: number[] = []
+      for (let b = 0; b < PHASH_BANDS; b++) {
+        const bucket = bands[b].get(ph.slice(b * 2, b * 2 + 2))
+        if (bucket) for (const cj of bucket) out.push(cj)
+      }
+      return out
+    }
+  } else {
+    const k = comps.length
+    const repVec = rep.map((slot) => vecOfSlot(slot))
+    const adj: number[][] = Array.from({ length: k }, () => [])
+    matchPair = (i: number, j: number): boolean => {
+      if (i === j) return true
+      const a = vecOfSlot(i)
+      const b = vecOfSlot(j)
+      if (!a || !b) return false
+      if (!coarsePass(a.sig, b.sig)) return false
+      if (cosine(a.vec, b.vec) < SIMILAR_CNN_COS) return false
+      return !colorVeto || colorDistance(colorOf[i], colorOf[j]) <= SIMILAR_COLOR_MAX
+    }
+    for (let i = 0; i < k; i++) {
+      const vi = repVec[i]
+      if (!vi) continue
+      for (let j = i + 1; j < k; j++) {
+        const vj = repVec[j]
+        if (!vj) continue
+        if (!coarsePass(vi.sig, vj.sig)) continue
+        if (cosine(vi.vec, vj.vec) < SIMILAR_CNN_COS) continue
+        if (colorVeto && colorDistance(colorOf[rep[i]], colorOf[rep[j]]) > SIMILAR_COLOR_MAX) continue
+        adj[i].push(j)
+        adj[j].push(i)
+      }
+    }
+    candOf = (ci: number): number[] => adj[ci]
   }
 
   const assigned = new Uint8Array(comps.length)
@@ -373,16 +452,10 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
       continue
     }
     const seed = rep[ci]
-    const seedPh = rows[seed].phash as string
     const slots = comps[ci].slice()
     const included = [ci]
-    const cand = new Set<number>()
-    for (let b = 0; b < PHASH_BANDS; b++) {
-      const bucket = bands[b].get(seedPh.slice(b * 2, b * 2 + 2))
-      if (!bucket) continue
-      for (const cj of bucket) if (cj !== ci && !assigned[cj]) cand.add(cj)
-    }
-    for (const cj of [...cand].sort((a, b) => a - b)) {
+    const uniq = [...new Set(candOf(ci))].filter((cj) => cj !== ci && !assigned[cj]).sort((a, b) => a - b)
+    for (const cj of uniq) {
       if (assigned[cj]) continue
       if (slots.length + comps[cj].length > MAX_GROUP_MEMBERS) continue
       if (!matchPair(seed, rep[cj])) continue
@@ -411,18 +484,37 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
 
     let pd = 0
     let dd = 0
+    let cos: number | undefined
     let sim = 100
     if (!exact) {
-      // 组内最远一对决定「相似度」，不再拿平均值把差距藏起来
-      for (let a = 0; a < sorted.length; a++) {
-        for (let b = a + 1; b < sorted.length; b++) {
-          const dP = hammingHex(rows[sorted[a]].phash as string, rows[sorted[b]].phash as string)
-          const dD = hammingHex(rows[sorted[a]].dhash as string, rows[sorted[b]].dhash as string)
-          if (dP > pd) pd = dP
-          if (dD > dd) dd = dD
+      if (mode === 'cnn') {
+        let minCos = 1
+        for (let a = 0; a < sorted.length; a++) {
+          const va = vecOfSlot(sorted[a])?.vec
+          if (!va) continue
+          for (let b = a + 1; b < sorted.length; b++) {
+            const vb = vecOfSlot(sorted[b])?.vec
+            if (!vb) continue
+            const c = cosine(va, vb)
+            if (c < minCos) minCos = c
+          }
         }
+        cos = minCos
+        sim = Math.max(0, Math.min(99, Math.round(minCos * 100)))
+      } else {
+        // 组内最远一对决定「相似度」，不再拿平均值把差距藏起来
+        for (let a = 0; a < sorted.length; a++) {
+          for (let b = a + 1; b < sorted.length; b++) {
+            const dP = hammingHex(rows[sorted[a]].phash as string, rows[sorted[b]].phash as string)
+            const dD = hammingHex(rows[sorted[a]].dhash as string, rows[sorted[b]].dhash as string)
+            if (dP > pd) pd = dP
+            if (dD > dd) dd = dD
+          }
+        }
+        sim = Math.max(0, Math.min(99, Math.round(100 - ((pd + dd) / 128) * 100)))
       }
-      sim = Math.max(0, Math.min(99, Math.round(100 - ((pd + dd) / 128) * 100)))
+    } else if (mode === 'cnn') {
+      cos = 1
     }
 
     const members = sorted.map((i) => items[i])
@@ -433,6 +525,7 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
       sim,
       pd,
       dd,
+      ...(cos !== undefined ? { cos } : {}),
       members,
       recommended: members[0].id,
       reclaim
@@ -456,6 +549,11 @@ export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
     pending,
     oversized,
     tookMs: Date.now() - t0,
-    thresholds: { p: SIMILAR_PHASH_MAX, d: SIMILAR_DHASH_MAX }
+    mode,
+    thresholds: {
+      p: SIMILAR_PHASH_MAX,
+      d: SIMILAR_DHASH_MAX,
+      ...(mode === 'cnn' ? { cosine: SIMILAR_CNN_COS } : {})
+    }
   }
 }

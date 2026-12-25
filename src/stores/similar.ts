@@ -13,7 +13,14 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { useAssetStore } from './assets'
 import { useLibraryStore } from './library'
-import type { StashSimilarGroup, StashSimilarProgress, StashSimilarScanResult } from '../env'
+import type {
+  StashSimilarGroup,
+  StashSimilarMode,
+  StashSimilarProgress,
+  StashSimilarScanResult,
+  StashSimilarWorkerProgress,
+  StashSimilarWorkerStatus
+} from '../env'
 
 export interface SimilarResult {
   /** 已移入回收站的 member id */
@@ -30,7 +37,7 @@ export interface SimilarMeta {
   pending: number
   oversized: number
   tookMs: number
-  thresholds: { p: number; d: number }
+  thresholds: { p: number; d: number; cosine?: number }
 }
 
 export const useSimilarStore = defineStore('similar', () => {
@@ -47,25 +54,58 @@ export const useSimilarStore = defineStore('similar', () => {
   /** 当前检测范围：null = 全库（所有素材）；数字 = 该文件夹及其子文件夹 */
   const scopeFolderId = ref<number | null>(null)
   const scopeLabel = ref('所有素材')
-  /** 指纹补算进度（扫描遮罩的进度条用） */
+  /** 指纹补算 / AI 特征提取进度（扫描遮罩的进度条用） */
   const progress = ref<StashSimilarProgress | null>(null)
+  /** 检测方式：hash = 感知指纹（默认）；cnn = imagededup MobileNetV3 特征 */
+  const mode = ref<StashSimilarMode>('hash')
+  /** CNN 模式下是否用颜色签名否决配色差太大的候选（默认开） */
+  const colorVeto = ref(true)
+  /** AI 检测组件状态（未查到时为 null） */
+  const workerStatus = ref<StashSimilarWorkerStatus | null>(null)
+  /** 组件安装进度 */
+  const workerProgress = ref<StashSimilarWorkerProgress | null>(null)
+  const installing = ref(false)
+  const workerError = ref<string | null>(null)
 
   /** 同一时刻只允许一轮检测 */
   let inflight: Promise<void> | null = null
-  /** 检测途中范围被切换：等在途的一轮收尾后按新范围自动重跑 */
+  /** 检测途中范围/方式被切换：等在途的一轮收尾后按新配置自动重跑 */
   let wantRestart = false
 
   if (typeof window !== 'undefined' && window.stash?.similar?.onProgress) {
     window.stash.similar.onProgress((d) => {
       progress.value = d
     })
+    window.stash.similar.onWorkerProgress((d) => {
+      const p = d as StashSimilarWorkerProgress
+      workerProgress.value = p
+      if (p.phase === 'error') workerError.value = p.error ?? '组件安装失败'
+    })
+  }
+
+  /** CNN 模式但组件没装：弹窗显示安装引导而不是扫描遮罩 */
+  const workerBlocked = computed(
+    () => mode.value === 'cnn' && workerStatus.value !== null && !workerStatus.value.installed
+  )
+
+  async function refreshWorkerStatus(): Promise<void> {
+    try {
+      const r = await window.stash.similar.workerStatus()
+      if (r.ok && r.data) workerStatus.value = r.data
+    } catch (e) {
+      workerError.value = String((e as Error)?.message ?? e)
+    }
   }
 
   /** 工具栏按钮角标：当前范围内、本次会话尚未处理的组数 */
   const pendingGroups = computed(() => groups.value.filter((g) => !results.value[g.id]).length)
 
   async function fetchScan(): Promise<void> {
-    const r = await window.stash.similar.scan({ folderId: scopeFolderId.value })
+    const r = await window.stash.similar.scan({
+      folderId: scopeFolderId.value,
+      mode: mode.value,
+      colorVeto: colorVeto.value
+    })
     if (!r.ok || !r.data) {
       error.value = r.error ?? '检测失败'
       scanned.value = true
@@ -84,6 +124,7 @@ export const useSimilarStore = defineStore('similar', () => {
       tookMs: d.tookMs,
       thresholds: d.thresholds
     }
+    // 服务端会回报本次实际模式（防御：若组件缺失 etc. 由上层错误处理）
     scanned.value = true
     error.value = null
   }
@@ -104,6 +145,14 @@ export const useSimilarStore = defineStore('similar', () => {
     if (inflight) return inflight
     const p = (async () => {
       wantRestart = false
+      if (mode.value === 'cnn') {
+        if (!workerStatus.value) await refreshWorkerStatus()
+        if (!workerStatus.value?.installed) {
+          // 组件缺失：不进入扫描态，弹窗里显示安装引导
+          scanned.value = false
+          return
+        }
+      }
       if (spinner && open.value) scanning.value = true
       progress.value = { done: 0, total: 0, phase: 'fingerprint' }
       try {
@@ -125,6 +174,57 @@ export const useSimilarStore = defineStore('similar', () => {
     return p
   }
 
+  /** 切换检测方式（手动）。换方式清空本轮结果，组件已装则立即重扫 */
+  async function setMode(m: StashSimilarMode): Promise<void> {
+    if (m === mode.value || inflight) return
+    mode.value = m
+    error.value = null
+    workerError.value = null
+    clearResults()
+    progress.value = null
+    await refreshWorkerStatus()
+    if (m === 'cnn' && !workerStatus.value?.installed) return
+    await scan(true)
+  }
+
+  /** 开关 CNN 模式下的颜色签名否决（已检测过则立刻按新设置重扫，向量已缓存很快） */
+  async function setColorVeto(v: boolean): Promise<void> {
+    if (v === colorVeto.value || inflight) return
+    colorVeto.value = v
+    if (mode.value === 'cnn' && scanned.value) {
+      clearResults()
+      await scan(true)
+    }
+  }
+
+  /** 安装 AI 检测组件（默认从 GitHub Release 下载；`fromFile` 走本地 zip 选择框） */
+  async function installWorker(fromFile = false): Promise<void> {
+    if (installing.value) return
+    installing.value = true
+    workerError.value = null
+    workerProgress.value = { phase: fromFile ? 'extract' : 'download', percent: 0 }
+    try {
+      const r = fromFile
+        ? await window.stash.similar.installWorkerFromFile()
+        : await window.stash.similar.installWorker()
+      if (!r.ok) {
+        workerError.value = r.error ?? '组件安装失败'
+        return
+      }
+      if (r.data) workerStatus.value = r.data
+      if (r.data?.installed && open.value && mode.value === 'cnn') {
+        clearResults()
+        // 不在这里 await：让 installing 立刻复位，扫描态由 scanning 接管
+        void scan(true)
+      }
+    } catch (e) {
+      workerError.value = String((e as Error)?.message ?? e)
+    } finally {
+      installing.value = false
+      workerProgress.value = null
+    }
+  }
+
   /** 换库 / 关库：整份状态清空（由 GalleryGrid 监听库变化调用） */
   function reset(): void {
     inflight = null
@@ -139,6 +239,10 @@ export const useSimilarStore = defineStore('similar', () => {
     scopeFolderId.value = null
     scopeLabel.value = '所有素材'
     progress.value = null
+    error.value = null
+    workerError.value = null
+    workerProgress.value = null
+    installing.value = false
   }
 
   /**
@@ -151,6 +255,7 @@ export const useSimilarStore = defineStore('similar', () => {
     const changed = scopeFolderId.value !== fid
     scopeFolderId.value = fid
     scopeLabel.value = label || '所有素材'
+    void refreshWorkerStatus()
     if (changed) {
       clearResults()
       if (inflight) {
@@ -245,11 +350,22 @@ export const useSimilarStore = defineStore('similar', () => {
     scopeLabel,
     progress,
     pendingGroups,
+    mode,
+    colorVeto,
+    workerStatus,
+    workerProgress,
+    installing,
+    workerError,
+    workerBlocked,
     scan,
     rescan,
     reset,
     openModal,
     closeModal,
+    setMode,
+    setColorVeto,
+    installWorker,
+    refreshWorkerStatus,
     commit,
     undo
   }

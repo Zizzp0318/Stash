@@ -928,6 +928,19 @@ export async function computePerceptual(
   }
 }
 
+/**
+ * 给 imagededup CNN worker 准备统一输入：EXIF 摆正、透明底铺白、等比缩进 256×256 白底方图、JPEG。
+ * 由主进程用 sharp 统一解码（含 HEIC），worker 就不必面对各种格式/方向/透明通道的差异。
+ */
+export async function makeCnnInput(srcAbs: string, ext: string, outAbs: string): Promise<void> {
+  await (await openImageSource(srcAbs, ext))
+    .rotate()
+    .flatten({ background: '#ffffff' })
+    .resize(256, 256, { fit: 'contain', background: '#ffffff' })
+    .jpeg({ quality: 82 })
+    .toFile(outAbs)
+}
+
 // —— 队列 ——
 /**
  * 每一批（一次 ensureBatch 调用）单独记进度。

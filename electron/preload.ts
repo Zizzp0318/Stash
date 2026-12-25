@@ -239,9 +239,17 @@ contextBridge.exposeInMainWorld('stash', {
    * `opts.folderId`：null/省略 = 全库；数字 = 该文件夹及其子文件夹。
    */
   similar: {
-    scan: (opts?: { folderId?: number | null }) => ipcRenderer.invoke('similar:scan', opts ?? {}),
-    /** 检测进度（补算指纹 done/total；phase='group' 表示指纹齐了、正在比对分组） */
-    onProgress: (cb: (d: unknown) => void) => subscribe('similar:progress', cb)
+    scan: (opts?: { folderId?: number | null; mode?: 'hash' | 'cnn'; colorVeto?: boolean }) =>
+      ipcRenderer.invoke('similar:scan', opts ?? {}),
+    /** 检测进度（phase='fingerprint'|'cnn'|'group'|'done'，done/total 为对应阶段进度） */
+    onProgress: (cb: (d: unknown) => void) => subscribe('similar:progress', cb),
+    /** AI 检测组件（imagededup CNN worker）状态 */
+    workerStatus: () => ipcRenderer.invoke('similar:worker-status'),
+    /** 下载并安装组件（进度走 onWorkerProgress） */
+    installWorker: () => ipcRenderer.invoke('similar:worker-install'),
+    /** 从本地 zip 安装组件（弹出文件选择框） */
+    installWorkerFromFile: () => ipcRenderer.invoke('similar:worker-install-file'),
+    onWorkerProgress: (cb: (d: unknown) => void) => subscribe('similar:worker-progress', cb)
   },
   app: {
     info: () => ipcRenderer.invoke('app:info'),

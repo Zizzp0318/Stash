@@ -47,7 +47,35 @@ const ICON_TRASH =
   '<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M2.4 3.8h9.2M5.4 3.8V2.6h3.2v1.2M3.6 3.8l.5 7.1h5.8l.5-7.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.7 6v3.2M8.3 6v3.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>'
 
 /* ==================== 派生状态 ==================== */
-const busy = computed(() => similar.scanning || (similar.open && !similar.scanned))
+const busy = computed(
+  () =>
+    similar.scanning ||
+    (similar.open && !similar.scanned && !similar.workerBlocked && !similar.installing)
+)
+const showInstall = computed(
+  () => similar.mode === 'cnn' && (similar.workerBlocked || similar.installing)
+)
+const installPercent = computed(() => {
+  const p = similar.workerProgress
+  if (!p) return 0
+  if (p.phase === 'verify' || p.phase === 'extract') return 100
+  return Math.max(0, Math.min(100, p.percent ?? 0))
+})
+const installText = computed(() => {
+  const p = similar.workerProgress
+  if (!p) return ''
+  if (p.phase === 'download') {
+    const rec = (p.received ?? 0) / 1048576
+    const mb = p.total
+      ? `（${rec > 0.1 ? rec.toFixed(1) + ' MB / ' : ''}${(p.total / 1048576).toFixed(0)} MB）`
+      : ''
+    return `正在下载 AI 检测组件${p.percent != null ? ' ' + p.percent + '%' : ''}${mb}`
+  }
+  if (p.phase === 'verify') return '正在校验组件完整性…'
+  if (p.phase === 'extract') return '正在解压组件…'
+  if (p.phase === 'done') return '安装完成'
+  return p.error ?? '安装失败'
+})
 const allGroups = computed(() => similar.groups)
 const visible = computed(() =>
   allGroups.value.filter((g) => filter.value === 'all' || g.kind === filter.value)
@@ -60,7 +88,7 @@ const counts = computed(() => {
 const filters = computed(() => [
   { key: 'all' as Filter, label: '全部', count: counts.value.all },
   { key: 'exact' as Filter, label: '字节相同', count: counts.value.exact },
-  { key: 'near' as Filter, label: '近似重复', count: counts.value.near }
+  { key: 'near' as Filter, label: similar.mode === 'cnn' ? 'AI 相似' : '近似重复', count: counts.value.near }
 ])
 const stats = computed(() => {
   const all = allGroups.value
@@ -91,7 +119,13 @@ const subText = computed(() => {
     if (freed > 0) parts.push(`已释放 ${fmtSize(freed)}`)
   }
   const mt = similar.meta
-  if (done < total && mt) parts.push(`阈值 标准（pHash ≤ ${mt.thresholds.p} · dHash ≤ ${mt.thresholds.d}）`)
+  if (done < total && mt) {
+    if (similar.mode === 'cnn') {
+      parts.push(`阈值 余弦 ≥ ${(mt.thresholds.cosine ?? 0.9).toFixed(2)}${similar.colorVeto ? ' · 颜色否决 开' : ''}`)
+    } else {
+      parts.push(`阈值 标准（pHash ≤ ${mt.thresholds.p} · dHash ≤ ${mt.thresholds.d}）`)
+    }
+  }
   if (mt && mt.pending > 0) parts.push(`还有 ${mt.pending} 张未检测`)
   if (mt && mt.oversized > 0) parts.push(`已忽略 ${mt.oversized} 个超大相似组`)
   return parts.join(' · ')
@@ -176,10 +210,14 @@ const metricChips = computed<Array<{ label: string; value: string }>>(() => {
       { label: '感知哈希', value: '距离 0' }
     ]
   }
-  const chips: Array<{ label: string; value: string }> = [
-    { label: 'pHash 距离', value: String(g.pd) },
-    { label: 'dHash 距离', value: String(g.dd) }
-  ]
+  const chips: Array<{ label: string; value: string }> = []
+  if (similar.mode === 'cnn') {
+    chips.push({ label: '余弦相似度', value: (g.cos ?? 0).toFixed(3) })
+    chips.push({ label: '匹配方式', value: 'CNN 特征' })
+  } else {
+    chips.push({ label: 'pHash 距离', value: String(g.pd) })
+    chips.push({ label: 'dHash 距离', value: String(g.dd) })
+  }
   if (g.members.length === 2) {
     const [a, b] = g.members
     if (a.w && a.h && b.w && b.h) {
@@ -189,14 +227,21 @@ const metricChips = computed<Array<{ label: string; value: string }>>(() => {
   } else {
     chips.push({ label: '组内', value: `${g.members.length} 张` })
   }
-  if (mt) chips.push({ label: '阈值', value: `≤ ${mt.thresholds.p} / ≤ ${mt.thresholds.d}` })
+  if (mt) {
+    if (similar.mode === 'cnn') {
+      chips.push({ label: '阈值', value: `≥ ${(mt.thresholds.cosine ?? 0.9).toFixed(2)}` })
+      if (!similar.colorVeto) chips.push({ label: '颜色否决', value: '关' })
+    } else {
+      chips.push({ label: '阈值', value: `≤ ${mt.thresholds.p} / ≤ ${mt.thresholds.d}` })
+    }
+  }
   return chips
 })
 
 /** 指纹补算进度百分比；null = 当前阶段不需要/没有确定进度（用不确定进度条） */
 const scanPercent = computed<number | null>(() => {
   const p = similar.progress
-  if (!p || p.phase !== 'fingerprint' || p.total <= 0) return null
+  if (!p || (p.phase !== 'fingerprint' && p.phase !== 'cnn') || p.total <= 0) return null
   return Math.max(0, Math.min(100, Math.round((p.done / p.total) * 100)))
 })
 
@@ -282,7 +327,7 @@ function listSub(g: StashSimilarGroup): string {
     const total = g.members.reduce((s, m) => s + m.size, 0)
     return `字节相同 · ${fmtSize(total)}`
   }
-  return `近似 ${g.sim}% · 可省 ${fmtSize(g.reclaim)}`
+  return `${similar.mode === 'cnn' ? 'AI ' : '近似 '}${g.sim}% · 可省 ${fmtSize(g.reclaim)}`
 }
 function pillText(g: StashSimilarGroup): string {
   const r = resultOf(g)
@@ -556,6 +601,27 @@ async function rescan(): Promise<void> {
   await similar.rescan()
 }
 
+/** 切换检测方式（用户手动）：换方式会清空当前组与选择并重新检测 */
+async function switchMode(m: 'hash' | 'cnn'): Promise<void> {
+  if (busy.value || similar.installing || similar.mode === m) return
+  hideToast()
+  activeId.value = null
+  acts.value = {}
+  confirmAll.value = false
+  filter.value = 'all'
+  await similar.setMode(m)
+}
+
+/** CNN 模式下切换「颜色签名否决」 */
+async function toggleVeto(): Promise<void> {
+  if (busy.value || similar.mode !== 'cnn') return
+  hideToast()
+  activeId.value = null
+  acts.value = {}
+  confirmAll.value = false
+  await similar.setColorVeto(!similar.colorVeto)
+}
+
 /* ==================== 关闭 / 键盘 ==================== */
 function close(): void {
   similar.closeModal()
@@ -628,6 +694,16 @@ onBeforeUnmount(() => {
 
             <div class="sm-head-right">
               <button
+                v-if="similar.mode === 'cnn'"
+                type="button"
+                class="sm-veto"
+                :class="{ on: similar.colorVeto }"
+                data-sm-veto
+                :disabled="busy || !!busyId"
+                :title="similar.colorVeto ? '颜色签名否决：开（点击关闭，允许配色不同的候选）' : '颜色签名否决：关（点击开启，过滤配色差异过大的图）'"
+                @click="toggleVeto"
+              >色差否决</button>
+              <button
                 type="button"
                 class="sm-iconbtn"
                 data-sm-rescan
@@ -652,6 +728,26 @@ onBeforeUnmount(() => {
           <div class="sm-body">
             <!-- 左：分组列表 -->
             <aside class="sm-listwrap">
+              <div class="sm-modebar" role="tablist" aria-label="检测方式">
+                <button
+                  type="button"
+                  class="sm-modebtn"
+                  :class="{ on: similar.mode === 'hash' }"
+                  data-sm-mode="hash"
+                  :disabled="busy || !!busyId || similar.installing"
+                  title="感知指纹：pHash / dHash + 颜色签名，速度快"
+                  @click="switchMode('hash')"
+                >指纹检测</button>
+                <button
+                  type="button"
+                  class="sm-modebtn"
+                  :class="{ on: similar.mode === 'cnn' }"
+                  data-sm-mode="cnn"
+                  :disabled="busy || !!busyId || similar.installing"
+                  title="AI 特征：imagededup MobileNetV3 + 余弦相似度"
+                  @click="switchMode('cnn')"
+                >AI 特征</button>
+              </div>
               <div class="sm-progress">
                 <span>待处理 <b>{{ stats.total - stats.done }}</b> 组</span>
                 <span class="sm-done-txt">{{ busy ? '扫描中…' : `已处理 ${stats.done}` }}</span>
@@ -701,16 +797,56 @@ onBeforeUnmount(() => {
 
             <!-- 右：对比 / 扫描 / 完成 -->
             <section class="sm-main">
+              <!-- AI 检测组件安装引导 -->
+              <div v-if="showInstall" class="sm-scan sm-install" data-sm-install>
+                <div class="sm-install-ico">
+                  <svg viewBox="0 0 24 24" fill="none">
+                    <path d="M12 3v11m0 0l-4-4m4 4l4-4M4 17v2.2c0 .9.7 1.6 1.6 1.6h12.8c.9 0 1.6-.7 1.6-1.6V17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </div>
+                <div class="sm-scan-title" data-sm-install-title>AI 特征检测需要安装组件</div>
+                <div class="sm-scan-sub">
+                  使用 imagededup 的 MobileNetV3 特征与余弦相似度，对缩放、重压缩、加水印等变体更敏感。<br />
+                  组件只需安装一次（下载约 220 MB，解压后约 600 MB），装好后本机离线可用；也可从本地压缩包安装。
+                </div>
+                <div v-if="similar.installing" class="sm-install-prog">
+                  <div class="sm-scan-bar det">
+                    <i class="det" :style="{ width: installPercent + '%' }"></i>
+                  </div>
+                  <p class="sm-install-sub" data-sm-install-sub>{{ installText }}</p>
+                </div>
+                <div v-else class="sm-install-acts">
+                  <button
+                    type="button"
+                    class="sm-btn primary"
+                    data-sm-install-btn
+                    @click="similar.installWorker(false)"
+                  >下载并安装</button>
+                  <button
+                    type="button"
+                    class="sm-btn ghost"
+                    data-sm-install-file
+                    @click="similar.installWorker(true)"
+                  >从本地压缩包安装</button>
+                </div>
+                <p v-if="similar.workerError" class="sm-install-err" data-sm-install-err>{{ similar.workerError }}</p>
+              </div>
+
               <!-- 扫描中 -->
-              <div v-if="busy" class="sm-scan" data-sm-scan>
+              <div v-else-if="busy" class="sm-scan" data-sm-scan>
                 <div class="sm-ring"></div>
-                <div class="sm-scan-title">正在检测「{{ similar.scopeLabel }}」</div>
+                <div class="sm-scan-title">
+                  {{ similar.progress?.phase === 'cnn' ? '正在分析 AI 特征' : '正在检测' }}「{{ similar.scopeLabel }}」
+                </div>
                 <div class="sm-scan-sub" data-sm-scan-sub>
-                  <template v-if="scanPercent != null">
+                  <template v-if="scanPercent != null && similar.progress?.phase === 'cnn'">
+                    计算 CNN 特征 {{ similar.progress?.done }} / {{ similar.progress?.total }} 张{{ scanPercent >= 100 ? ' · 正在比对分组…' : '' }}
+                  </template>
+                  <template v-else-if="scanPercent != null">
                     计算图片感知指纹 {{ similar.progress?.done }} / {{ similar.progress?.total }} 张{{ scanPercent >= 100 ? ' · 正在比对分组…' : '' }}
                   </template>
                   <template v-else>
-                    按 pHash / dHash 指纹比对{{ similar.meta ? ` · 阈值 pHash ≤ ${similar.meta.thresholds.p} · dHash ≤ ${similar.meta.thresholds.d}` : '' }}
+                    {{ similar.mode === 'cnn' ? '按 imagededup CNN 特征计算余弦相似度' : '按 pHash / dHash 指纹比对' }}
                   </template>
                 </div>
                 <div class="sm-scan-bar" :class="{ det: scanPercent != null }">
@@ -723,7 +859,7 @@ onBeforeUnmount(() => {
                 <div class="sm-cmp-head">
                   <span class="sm-index" data-sm-index>第 {{ activeIndex + 1 }} / {{ visible.length }} 组</span>
                   <span class="sm-kind" :class="activeGroup.kind">
-                    {{ activeGroup.kind === 'exact' ? '字节相同' : '近似重复' }}
+                    {{ activeGroup.kind === 'exact' ? '字节相同' : (similar.mode === 'cnn' ? 'AI 相似' : '近似重复') }}
                   </span>
                   <span class="sm-sim">
                     {{ activeGroup.kind === 'exact' ? '内容校验一致' : `相似度 ${activeGroup.sim}%` }}
@@ -1104,6 +1240,41 @@ onBeforeUnmount(() => {
 .sm-iconbtn.sm { width: 24px; height: 24px; border-radius: 6px; }
 .sm-iconbtn.sm svg { width: 14px; height: 14px; }
 
+.sm-veto {
+  flex: none;
+  height: 24px; padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px; font-family: var(--font);
+  color: var(--text-3);
+  background: transparent;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.sm-veto:hover:not(:disabled) { color: var(--text-1); background: var(--bg-hover); }
+.sm-veto.on { color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }
+.sm-veto:disabled { opacity: 0.4; pointer-events: none; }
+
+/* 左栏顶部：检测方式切换（沿用设置面板分段控件口径） */
+.sm-modebar {
+  flex-shrink: 0;
+  display: flex;
+  margin: 11px 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.sm-modebtn {
+  flex: 1;
+  padding: 6px 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px; font-family: var(--font);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.sm-modebtn:hover:not(.on):not(:disabled) { color: var(--text-1); }
+.sm-modebtn.on { background: var(--accent-soft); color: var(--text-1); }
+.sm-modebtn:disabled { opacity: 0.45; pointer-events: none; }
+
 /* ---------- 主体布局 ---------- */
 .sm-body {
   flex: 1; min-height: 0;
@@ -1471,6 +1642,26 @@ onBeforeUnmount(() => {
 @keyframes sm-indet {
   0% { left: -38%; }
   100% { left: 100%; }
+}
+
+/* ---------- AI 组件安装引导 ---------- */
+.sm-install-ico {
+  width: 52px; height: 52px; border-radius: 14px;
+  display: grid; place-items: center;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+.sm-install-ico svg { width: 24px; height: 24px; }
+.sm-install .sm-scan-sub { max-width: 440px; line-height: 1.7; }
+.sm-install-acts { display: flex; gap: 10px; margin-top: 20px; }
+.sm-install-prog { width: min(320px, 78%); margin-top: 18px; }
+.sm-install-prog .sm-scan-bar { width: 100%; margin-top: 0; }
+.sm-install-sub { margin-top: 9px; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.sm-install-err {
+  margin-top: 14px; max-width: 450px;
+  font-size: 12px; color: #d64545;
+  word-break: break-word;
 }
 
 /* ---------- 完成 / 空态 ---------- */
