@@ -779,8 +779,6 @@ async function writeImageMeta(asset: { id: number; rel_path: string; ext: string
 async function writeIndexFields(asset: { id: number; rel_path: string; ext: string }, libPath: string): Promise<void> {
   // 尺寸那条自己会过 `dbIf`（见 `writeImageMeta`）；这里继续用同一个 libPath，不现取当前库
   await writeImageMeta(asset, libPath)
-  // 感知指纹（相似图检测）与色板开关无关：开关只决定「要不要算五色板」
-  await writeFingerprint(asset, libPath)
   if (!getSettings().importing.palette) return
   // `await writeImageMeta` 之后又是新的异步边界 → 读之前先确认库没变。
   // 读和写是**两个** await 边界（中间还夹着 `computePalette` 的一次完整解码），
@@ -891,6 +889,9 @@ export async function computePalette(abs: string, ext = ''): Promise<string | nu
  * 感知指纹（pHash / dHash）：先按 EXIF 摆正、透明底铺白、转灰度缩到 32×32，
  * 再用 `fingerprint.perceptualHashes` 算两个 64 位指纹。**不在这里写库**，只算。
  *
+ * 调用方是独立检测任务（`similar.ts` 的 `detectAndScan`，点「查找重复」时按当前范围补算），
+ * **不再挂在缩略图回填里**：缩略图队列按批慢跑、失败还被拉黑，会把指纹拖成「等指纹」。
+ *
  * 透明底铺白是必须的：直接丢 alpha 时透明 PNG 的 RGB 常是全 0，整图变纯黑，
  * 于是所有透明素材的指纹都一样、被判成一堆重复。
  */
@@ -911,35 +912,6 @@ export async function computePerceptual(abs: string, ext = ''): Promise<{ phash:
   } catch {
     return null
   }
-}
-
-/**
- * 写回感知指纹（幂等：两个字段都已有值就不再算）。
- *
- * 与 `computePalette` / `writeImageMeta` 相同的库安全约定：中间的 `await` 之后库可能已经切了，
- * 写库前必须用 `dbIf(libPath)` 复核，不能 `requireCurrent()`。
- */
-async function writeFingerprint(
-  asset: { id: number; rel_path: string; ext: string },
-  libPath: string
-): Promise<void> {
-  const db0 = dbIf(libPath)
-  if (!db0) return
-  const row = db0.prepare('SELECT phash, dhash FROM assets WHERE id=?').get(asset.id) as
-    | { phash: string | null; dhash: string | null }
-    | undefined
-  if (!row || (row.phash != null && row.dhash != null)) return
-  let abs: string
-  try {
-    abs = resolveInLib(libPath, asset.rel_path)
-  } catch {
-    return
-  }
-  const fp = await computePerceptual(abs, asset.ext)
-  if (!fp) return
-  const db = dbIf(libPath)
-  if (!db) return
-  db.prepare('UPDATE assets SET phash=?, dhash=? WHERE id=?').run(fp.phash, fp.dhash, asset.id)
 }
 
 // —— 队列 ——

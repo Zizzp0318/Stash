@@ -781,6 +781,7 @@ export function watchLibrary(libPath: string, db: DB): void {
         `UPDATE assets
             SET size=?, file_mtime=?, content_hash=?, missing=0,
                 width=NULL, height=NULL, duration_ms=NULL, palette=NULL,
+                phash=NULL, dhash=NULL,
                 gen_meta=NULL, ai_source=NULL, gen_state=0
           WHERE id=?`
       ).run(st.size, mtime, hash, row.id)

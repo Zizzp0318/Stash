@@ -26,15 +26,26 @@ const assets = useAssetStore()
 const settings = useSettingsStore()
 const similar = useSimilarStore()
 
-// 相似图：换库清空；开库完成（booting 结束）后静默预热一次，只为让工具栏按钮的角标尽早出现
+// 相似图：换库 / 关库时清空会话状态；**不自动检测** —— 点「查找重复」时按当前所在位置检测
 watch(
-  () => [lib.info?.path ?? null, lib.booting] as const,
-  ([p, booting], old) => {
-    if (old && old[0] !== p) similar.reset()
-    if (p && !booting) similar.hydrate()
-  },
-  { immediate: true }
+  () => lib.info?.path ?? null,
+  (p, old) => {
+    if (old !== undefined && old !== p) similar.reset()
+  }
 )
+
+/** 当前视图对应的检测范围键（文件夹 id / null=所有素材），角标只在同一范围下显示 */
+const similarScopeKey = computed(() => assets.query.folderId ?? null)
+
+/**
+ * 查找重复：范围跟着当前所在位置走 ——
+ * 在文件夹里只检测该文件夹（含子文件夹）；在「所有素材」检测全库。
+ */
+function openSimilar(): void {
+  const fid = assets.query.folderId ?? null
+  const label = fid != null ? (lib.folderById.get(fid)?.name ?? '当前文件夹') : '所有素材'
+  similar.openModal(fid, label)
+}
 
 /**
  * 当前视图（瀑布 / 列表）。
@@ -1955,12 +1966,12 @@ function uninstallVsDebug(): void {
             type="button"
             class="dup-entry"
             data-dup-entry
-            title="扫描重复与相似图片（按感知指纹）"
-            @click="similar.openModal()"
+            :title="similarScopeKey == null ? '检测全库的重复与相似图片' : '检测当前文件夹（含子文件夹）的重复与相似图片'"
+            @click="openSimilar"
           >
             <svg viewBox="0 0 16 16" fill="none"><rect x="1.8" y="4.4" width="8.6" height="8.6" rx="2.2" stroke="currentColor" stroke-width="1.3" /><path d="M5.6 4.4V3.8A1.4 1.4 0 0 1 7 2.4h5.6a1.4 1.4 0 0 1 1.4 1.4V9.4a1.4 1.4 0 0 1-1.4 1.4h-.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /></svg>
             查找重复
-            <span v-if="similar.pendingGroups > 0" class="dup-badge" data-dup-badge>{{ similar.pendingGroups }}</span>
+            <span v-if="similar.pendingGroups > 0 && similar.scopeFolderId === similarScopeKey" class="dup-badge" data-dup-badge>{{ similar.pendingGroups }}</span>
           </button>
           <!--
             「导入」= 下拉触发器。点开有「导入文件 / 导入文件夹」两项。

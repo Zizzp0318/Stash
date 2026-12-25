@@ -43,7 +43,7 @@ const ICON_TRASH =
   '<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M2.4 3.8h9.2M5.4 3.8V2.6h3.2v1.2M3.6 3.8l.5 7.1h5.8l.5-7.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.7 6v3.2M8.3 6v3.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>'
 
 /* ==================== 派生状态 ==================== */
-const busy = computed(() => similar.scanning || similar.waiting || (similar.open && !similar.scanned))
+const busy = computed(() => similar.scanning || (similar.open && !similar.scanned))
 const allGroups = computed(() => similar.groups)
 const visible = computed(() =>
   allGroups.value.filter((g) => filter.value === 'all' || g.kind === filter.value)
@@ -75,9 +75,9 @@ const stats = computed(() => {
 })
 
 const subText = computed(() => {
-  if (busy.value) return '正在扫描库内重复与相似图片…'
+  if (busy.value) return `正在检测「${similar.scopeLabel}」…`
   const { total, done, freed, potential } = stats.value
-  const parts: string[] = [`共 ${total} 组`]
+  const parts: string[] = [`${similar.scopeLabel} · 共 ${total} 组`]
   if (done === 0) parts.push(`可释放约 ${fmtSize(potential)}`)
   else if (done === total) {
     parts.push('已全部处理')
@@ -88,7 +88,7 @@ const subText = computed(() => {
   }
   const mt = similar.meta
   if (done < total && mt) parts.push(`阈值 标准（pHash ≤ ${mt.thresholds.p} · dHash ≤ ${mt.thresholds.d}）`)
-  if (mt && mt.pending > 0) parts.push(`还有 ${mt.pending} 张未生成指纹`)
+  if (mt && mt.pending > 0) parts.push(`还有 ${mt.pending} 张未检测`)
   if (mt && mt.oversized > 0) parts.push(`已忽略 ${mt.oversized} 个超大相似组`)
   return parts.join(' · ')
 })
@@ -187,6 +187,13 @@ const metricChips = computed<Array<{ label: string; value: string }>>(() => {
   }
   if (mt) chips.push({ label: '阈值', value: `≤ ${mt.thresholds.p} / ≤ ${mt.thresholds.d}` })
   return chips
+})
+
+/** 指纹补算进度百分比；null = 当前阶段不需要/没有确定进度（用不确定进度条） */
+const scanPercent = computed<number | null>(() => {
+  const p = similar.progress
+  if (!p || p.phase !== 'fingerprint' || p.total <= 0) return null
+  return Math.max(0, Math.min(100, Math.round((p.done / p.total) * 100)))
 })
 
 const doneView = computed<DoneView | null>(() => {
@@ -480,7 +487,7 @@ async function rescan(): Promise<void> {
   activeId.value = null
   acts.value = {}
   confirmAll.value = false
-  await similar.scan(true)
+  await similar.rescan()
 }
 
 /* ==================== 关闭 / 键盘 ==================== */
@@ -558,7 +565,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="sm-iconbtn"
                 data-sm-rescan
-                title="重新扫描"
+                title="重新检测当前范围"
                 :disabled="busy || !!busyId"
                 @click="rescan"
               >
@@ -631,19 +638,18 @@ onBeforeUnmount(() => {
               <!-- 扫描中 -->
               <div v-if="busy" class="sm-scan" data-sm-scan>
                 <div class="sm-ring"></div>
-                <template v-if="similar.waiting">
-                  <div class="sm-scan-title" data-sm-waiting-title>正在等待图片指纹生成</div>
-                  <div class="sm-scan-sub">
-                    后台缩略图回填会顺带计算指纹{{ (similar.meta?.pending ?? 0) > 0 ? `，还剩 ${similar.meta?.pending} 张` : '' }}，完成后自动继续…
-                  </div>
-                </template>
-                <template v-else>
-                  <div class="sm-scan-title">正在扫描重复与相似图片</div>
-                  <div class="sm-scan-sub">
+                <div class="sm-scan-title">正在检测「{{ similar.scopeLabel }}」</div>
+                <div class="sm-scan-sub" data-sm-scan-sub>
+                  <template v-if="scanPercent != null">
+                    计算图片感知指纹 {{ similar.progress?.done }} / {{ similar.progress?.total }} 张{{ scanPercent >= 100 ? ' · 正在比对分组…' : '' }}
+                  </template>
+                  <template v-else>
                     按 pHash / dHash 指纹比对{{ similar.meta ? ` · 阈值 pHash ≤ ${similar.meta.thresholds.p} · dHash ≤ ${similar.meta.thresholds.d}` : '' }}
-                  </div>
-                </template>
-                <div class="sm-scan-bar"><i></i></div>
+                  </template>
+                </div>
+                <div class="sm-scan-bar" :class="{ det: scanPercent != null }">
+                  <i :class="{ det: scanPercent != null }" :style="scanPercent != null ? { width: scanPercent + '%' } : undefined"></i>
+                </div>
               </div>
 
               <!-- 对比 -->
@@ -868,19 +874,19 @@ onBeforeUnmount(() => {
                   <template v-else-if="doneView.kind === 'empty'">
                     <h3>没有发现重复或相似图片</h3>
                     <p v-if="(similar.meta?.pending ?? 0) > 0" data-sm-empty-pending>
-                      已比对 {{ similar.meta?.scanned ?? 0 }} 张；另有 <b>{{ similar.meta?.pending }}</b> 张的图片指纹还没生成
-                      （缩略图回填时顺带计算），稍后点「重新扫描」可发现更多
+                      在「{{ similar.scopeLabel }}」中已比对 {{ similar.meta?.scanned ?? 0 }} 张；另有
+                      <b>{{ similar.meta?.pending }}</b> 张暂时无法检测（文件缺失或无法解码）
                     </p>
-                    <p v-else>已比对 {{ similar.meta?.scanned ?? 0 }} 张图片，没有发现重复或相似项</p>
+                    <p v-else>在「{{ similar.scopeLabel }}」中已比对 {{ similar.meta?.scanned ?? 0 }} 张图片，没有发现重复或相似项</p>
                     <div class="sm-done-acts">
-                      <button type="button" class="sm-btn ghost" data-sm-done-rescan @click="rescan">重新扫描</button>
+                      <button type="button" class="sm-btn ghost" data-sm-done-rescan @click="rescan">重新检测</button>
                       <button type="button" class="sm-btn primary" data-sm-done-close @click="close">完成</button>
                     </div>
                   </template>
 
                   <template v-else-if="doneView.kind === 'emptyFiltered'">
                     <h3>这一类没有重复项</h3>
-                    <p>换个分类看看，或重新扫描整个库</p>
+                    <p>换个分类看看，或重新检测当前范围</p>
                   </template>
 
                   <template v-else-if="doneView.kind === 'pick'">
@@ -898,7 +904,7 @@ onBeforeUnmount(() => {
                       删掉的素材都在回收站里，确认无误后可在那里彻底删除
                     </div>
                     <div class="sm-done-acts">
-                      <button type="button" class="sm-btn ghost" data-sm-done-rescan @click="rescan">重新扫描</button>
+                      <button type="button" class="sm-btn ghost" data-sm-done-rescan @click="rescan">重新检测</button>
                       <button type="button" class="sm-btn primary" data-sm-done-close @click="close">完成并关闭</button>
                     </div>
                   </template>
@@ -1389,6 +1395,12 @@ onBeforeUnmount(() => {
   position: absolute; top: 0; left: 0; height: 100%; width: 38%;
   border-radius: 99px; background: var(--accent);
   animation: sm-indet 1.15s ease-in-out infinite;
+}
+/* 指纹补算阶段：确定进度（宽度按 done/total） */
+.sm-scan-bar i.det {
+  position: static; display: block; width: 0;
+  animation: none;
+  transition: width 0.18s ease;
 }
 @keyframes sm-indet {
   0% { left: -38%; }

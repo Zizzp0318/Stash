@@ -696,9 +696,22 @@ export interface StashSimilarScanResult {
   thresholds: { p: number; d: number }
 }
 
+export interface StashSimilarProgress {
+  /** 已处理的待补指纹图片数 */
+  done: number
+  /** 本次范围内需要补算指纹的图片总数（0 = 不需要算，直接分组） */
+  total: number
+  phase: 'fingerprint' | 'group' | 'done'
+}
+
 export interface StashSimilarApi {
-  /** 扫描库内重复 / 相似图片（只读索引里的感知指纹，不碰文件） */
-  scan: () => Promise<{ ok: boolean; data?: StashSimilarScanResult; error?: string }>
+  /**
+   * 独立检测重复 / 相似图片：先补算范围内缺失的感知指纹，再分组。
+   * `opts.folderId`：null/省略 = 全库（所有素材）；数字 = 该文件夹及子文件夹。
+   */
+  scan: (opts?: { folderId?: number | null }) => Promise<{ ok: boolean; data?: StashSimilarScanResult; error?: string }>
+  /** 检测进度（补算指纹阶段 done/total） */
+  onProgress: (cb: (d: StashSimilarProgress) => void) => () => void
 }
 
 export interface StashApi {

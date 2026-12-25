@@ -17,7 +17,7 @@
  */
 
 /** 谁在生成时写它（仅作文档与断言锚点） */
-export type DerivedProducer = 'thumb' | 'meta'
+export type DerivedProducer = 'thumb' | 'meta' | 'similar'
 /** 受哪个导入设置控制（键名即 `settings.importing` 下的字段） */
 export type DerivedSetting = 'palette' | 'extractMeta' | 'detectAi'
 
@@ -68,11 +68,13 @@ export const DERIVED_FIELDS: DerivedField[] = [
     setting: 'palette',
     addColumn: null
   },
-  // 相似图检测用的 64 位感知指纹（16 位 hex）。与色板/尺寸同属「生成缩略图时顺带写回」，
-  // 但**不受 `importing.palette` 开关控制**（相似图是独立功能，不跟着色板关掉就哑火）。
-  // 无开关 → `thumbSinkWhere` 永远把它们算进欠账条件，老库打开会自动补算。
-  { col: 'phash', producer: 'thumb', types: ['image'], pending: 'phash IS NULL', sink: true, addColumn: 'TEXT' },
-  { col: 'dhash', producer: 'thumb', types: ['image'], pending: 'dhash IS NULL', sink: true, addColumn: 'TEXT' },
+  // 相似图检测用的 64 位感知指纹（16 位 hex）。
+  // **不挂缩略图队列**：由独立检测任务（点「查找重复」时按当前范围补算，见 similar.ts）写入，
+  // 所以 pending=null / sink=false（缩略图回填不负责它们、也不会因缩略图失败而永远缺指纹）。
+  // 保留在注册表里的原因：① 老库打开时由 `ensureAdditiveColumns` 自动补列；
+  // ② `COPY_COLS` 会带着走——库内复制出来的副本直接继承同一份指纹，不用重算。
+  { col: 'phash', producer: 'similar', types: ['image'], pending: null, sink: false, addColumn: 'TEXT' },
+  { col: 'dhash', producer: 'similar', types: ['image'], pending: null, sink: false, addColumn: 'TEXT' },
   {
     col: 'duration_ms',
     producer: 'thumb',

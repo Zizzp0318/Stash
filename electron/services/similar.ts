@@ -1,24 +1,27 @@
 /**
- * 重复 / 相似图片扫描（相似图弹窗的后端）。
+ * 重复 / 相似图片检测（相似图弹窗的后端）。
  *
- * 两条线合并成一套并查集分组：
- *  ① **字节相同**：先按 `content_hash` 分桶（只读前 64KB 的弱哈希）→ 桶内用**全文件 SHA-256** 复核，
- *     只有全文件一致才并成一组。不直接信 `content_hash`：同大小且前 64KB 相同的不同文件会撞桶。
- *  ② **近似重复**：`pHash`（DCT 低频）+ `dHash`（梯度），要求 **两个都过阈值**（汉明距离
- *     ≤ 6 且 ≤ 8）才连边。候选对不暴力 O(n²) —— 把 pHash 切成 8 段、每段 8 bit 建倒排桶：
- *     汉明距离 ≤ 6 时最多 6 段有差异 → 鸽巢保证至少有 2 段完全相同，候选对一定会落到同一个桶里。
+ * 检测范围（scope）跟着界面当前所在位置走：
+ *   · `folderId` 为空 → 全库（「所有素材」视图）；
+ *   · 传了 `folderId` → 该文件夹**整棵子树**（与文件夹视图里看到的列表同一口径）。
  *
- * 分组上限 `MAX_GROUP_MEMBERS`：纯色图 / 连拍可能有上百张互相「相似」，这种超大簇不返回，
- * 避免界面上的「全部删除」变成一键灾难（`oversized` 计数回传给界面提示）。
+ * 两个阶段，**独立于缩略图回填**（不再等后台回填顺带算指纹）：
+ *  ① `detectAndScan()`：先给范围内还缺指纹的图片补算 pHash / dHash（并发 3、带进度回调），
+ *     解不开的写哨兵空串（`phash=''`）——不再反复重试、也不计入 pending；
+ *  ② `scan()`：按指纹聚类。两条线合并成一套并查集分组：
+ *     - **字节相同**：先按 `content_hash` 分桶（只读前 64KB 的弱哈希）→ 桶内用**全文件 SHA-256** 复核；
+ *     - **近似重复**：pHash（DCT 低频）+ dHash（梯度）双阈值（≤ 6 且 ≤ 8）；候选把 pHash 切 8 段、
+ *       每段 8 bit 建倒排桶（鸽巢保证距离 ≤ 6 的候选不漏）。
+ *  分组上限 `MAX_GROUP_MEMBERS`：纯色图 / 连拍可能聚成上百张的巨簇，不返回（`oversized` 计数提示）。
  *
- * 指纹字段 `phash` / `dhash` 由缩略图回填链路写入（见 `derived.ts` 注册表），本文件只读。
  * 回收站素材（`deleted_at` 非空）与失效素材（`missing=1`）不参与。
  */
 import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
-import { requireCurrent } from './library'
+import { getLibrary, requireCurrent } from './library'
 import { isThumbHash, resolveInLib } from './paths'
 import { hammingHex, isHash16 } from './fingerprint'
+import { computePerceptual } from './thumbs'
 
 /** 近似重复阈值（64 位汉明距离）：标准档。数字与弹窗副标题里展示的保持一致 */
 export const SIMILAR_PHASH_MAX = 6
@@ -27,6 +30,19 @@ export const SIMILAR_DHASH_MAX = 8
 const MAX_GROUP_MEMBERS = 50
 /** pHash 切 8 段（每段 8 bit = 2 位 hex）；阈值 6 < 8 → 鸽巢保证候选不漏 */
 const PHASH_BANDS = 8
+/** 指纹补算的并发（每张只解码到 32×32 灰度，2~3 并发既快又不把主进程的 CPU 打满） */
+const FP_CONCURRENCY = 3
+
+export interface SimilarScanScope {
+  /** null/省略 = 全库；数字 = 该文件夹及其子文件夹 */
+  folderId?: number | null
+}
+
+export interface SimilarProgress {
+  done: number
+  total: number
+  phase: 'fingerprint' | 'group' | 'done'
+}
 
 export interface SimilarItem {
   id: number
@@ -67,13 +83,15 @@ export interface SimilarScanResult {
   groups: SimilarGroup[]
   /** 参与比对的图片数（已有指纹） */
   scanned: number
-  /** 还没算指纹、本次未参与比对的图片数（回填完成后重新扫描可发现更多） */
+  /** 范围内还没查过指纹的图片数（正常应为 0；只有并发导入等极端时序才会非 0） */
   pending: number
   /** 因成员过多被忽略的簇数 */
   oversized: number
   tookMs: number
   thresholds: { p: number; d: number }
 }
+
+type Conn = ReturnType<typeof requireCurrent>
 
 interface RawRow {
   id: number
@@ -88,6 +106,33 @@ interface RawRow {
   dhash: string | null
   imported_at: number
   folder: string | null
+}
+
+interface MissRow {
+  id: number
+  rel_path: string
+  ext: string
+}
+
+function normFolderId(v: unknown): number | null {
+  return typeof v === 'number' && Number.isInteger(v) ? v : null
+}
+
+/**
+ * 范围过滤的 SQL 片段：CTE 递归收集文件夹子树。
+ * 参数只有 folderId 一个（且位于 SQL 最前），其它查询的 params 拼在它后面即可。
+ */
+function scopeFilter(folderId: number | null): { withSql: string; whereSql: string; params: number[] } {
+  if (folderId == null) return { withSql: '', whereSql: '', params: [] }
+  return {
+    withSql:
+      'WITH RECURSIVE sub(id) AS (' +
+      'SELECT id FROM folders WHERE id=? ' +
+      'UNION SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id' +
+      ') ',
+    whereSql: ' AND a.folder_id IN (SELECT id FROM sub)',
+    params: [folderId]
+  }
 }
 
 function displayFolder(p: string | null): string {
@@ -105,21 +150,113 @@ function fullSha256(libPath: string, relPath: string): string | null {
   }
 }
 
-export function scan(): SimilarScanResult {
+/**
+ * 补算范围内缺失的感知指纹（独立任务，不依赖缩略图回填）。
+ *
+ * - 只处理 `phash IS NULL OR dhash IS NULL` 的图片：已算过的直接跳过，可反复调用（断点续跑）。
+ * - 解码走 `thumbs.computePerceptual`（与缩略图共用 HEIC / EXIF 摆正 / 透明底铺白的口径）。
+ * - 解不开的（损坏 / 不支持）写 `phash=''`、`dhash=''` 哨兵：既不进分组，也不会每次重扫都白试。
+ * - 每个 await 之后复核库身份；中途切库/关库直接放弃（返回时抛 ERR_LIBRARY_CHANGED，由上层丢弃结果）。
+ */
+async function computeMissingFingerprints(
+  conn: Conn,
+  folderId: number | null,
+  onProgress?: (p: SimilarProgress) => void
+): Promise<void> {
+  const { db, path: libPath } = conn
+  const sc = scopeFilter(folderId)
+  const missing = db
+    .prepare(
+      `${sc.withSql}SELECT a.id, a.rel_path, a.ext FROM assets a
+       WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
+         AND (a.phash IS NULL OR a.dhash IS NULL)${sc.whereSql}
+       ORDER BY a.id`
+    )
+    .all(...sc.params) as unknown as MissRow[]
+
+  const total = missing.length
+  const emit = (done: number, phase: SimilarProgress['phase']): void => {
+    if (onProgress) onProgress({ done, total, phase })
+  }
+  emit(0, 'fingerprint')
+  if (total === 0) {
+    emit(0, 'group')
+    return
+  }
+
+  const stale = (): boolean => getLibrary()?.path !== libPath
+  const updateOk = db.prepare('UPDATE assets SET phash=?, dhash=? WHERE id=?')
+  const updateFail = db.prepare(
+    "UPDATE assets SET phash='', dhash='' WHERE id=? AND (phash IS NULL OR dhash IS NULL)"
+  )
+  let next = 0
+  let done = 0
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const i = next++
+      if (i >= total) return
+      if (stale()) return
+      const row = missing[i]
+      let fp: { phash: string; dhash: string } | null = null
+      try {
+        fp = await computePerceptual(resolveInLib(libPath, row.rel_path), row.ext)
+      } catch {
+        fp = null
+      }
+      if (stale()) return
+      try {
+        if (fp) updateOk.run(fp.phash, fp.dhash, row.id)
+        else updateFail.run(row.id)
+      } catch {
+        /* 库被关 / 行被并发删除：跳过该项，别让整轮检测炸掉 */
+      }
+      done++
+      emit(done, 'fingerprint')
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(FP_CONCURRENCY, total) }, () => worker()))
+  if (stale()) throw new Error('ERR_LIBRARY_CHANGED')
+  emit(total, 'group')
+}
+
+/**
+ * 独立检测入口（`similar:scan` IPC）：先补齐范围内缺失的指纹，再对同一范围做分组。
+ * 进度通过 `onProgress` 回调上报（主进程转成 `similar:progress` 事件）。
+ */
+export async function detectAndScan(
+  scope: SimilarScanScope = {},
+  onProgress?: (p: SimilarProgress) => void
+): Promise<SimilarScanResult> {
+  const conn = requireCurrent()
+  const folderId = normFolderId(scope.folderId)
+  await computeMissingFingerprints(conn, folderId, onProgress)
+  const result = scan({ folderId })
+  if (onProgress) onProgress({ done: 0, total: 0, phase: 'done' })
+  return result
+}
+
+/**
+ * 只读分组（不发 IPC，供 `detectAndScan` 与冒烟/诊断直接调用）。
+ * `scope.folderId` = 文件夹 id 时只比对这棵子树里的图片；省略 = 全库。
+ */
+export function scan(scope: SimilarScanScope = {}): SimilarScanResult {
   const t0 = Date.now()
   const { db, path: libPath } = requireCurrent()
+  const folderId = normFolderId(scope.folderId)
+  const sc = scopeFilter(folderId)
 
   const rawRows = db
     .prepare(
-      `SELECT a.id, a.name, a.rel_path, a.size, a.width, a.height, a.ext, a.content_hash,
+      `${sc.withSql}SELECT a.id, a.name, a.rel_path, a.size, a.width, a.height, a.ext, a.content_hash,
               a.phash, a.dhash, a.imported_at, f.path AS folder
        FROM assets a LEFT JOIN folders f ON f.id = a.folder_id
        WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
-         AND a.phash IS NOT NULL AND a.dhash IS NOT NULL`
+         AND a.phash IS NOT NULL AND a.dhash IS NOT NULL
+         AND a.phash <> '' AND a.dhash <> ''${sc.whereSql}`
     )
-    .all() as unknown as RawRow[]
+    .all(...sc.params) as unknown as RawRow[]
 
-  // 指纹不合法（脏值 / 手改 DB）的行按「未算指纹」计，不参与比对也不拼进任何 SQL
+  // 指纹不合法（脏值 / 手改 DB）的行按「待检测」计，不参与比对也不拼进任何 SQL
   const rows: RawRow[] = []
   for (const r of rawRows) {
     if (isHash16(r.phash) && isHash16(r.dhash)) rows.push(r)
@@ -128,11 +265,11 @@ export function scan(): SimilarScanResult {
 
   const pendingRow = db
     .prepare(
-      `SELECT count(*) AS c FROM assets
-       WHERE type='image' AND missing=0 AND deleted_at IS NULL
-         AND (phash IS NULL OR dhash IS NULL)`
+      `${sc.withSql}SELECT count(*) AS c FROM assets a
+       WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
+         AND (a.phash IS NULL OR a.dhash IS NULL)${sc.whereSql}`
     )
-    .get() as { c: number }
+    .get(...sc.params) as { c: number }
   const pending = pendingRow.c + invalidCount
 
   const n = rows.length

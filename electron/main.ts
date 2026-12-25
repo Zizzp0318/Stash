@@ -947,8 +947,16 @@ function bootstrap(): void {
     ipcMain.handle('asset:trash', (_e, { ids }) => wrap(() => assetsSvc.trashAssets(ids)))
     ipcMain.handle('asset:restore', (_e, { ids }) => wrap(() => assetsSvc.restoreAssets(ids)))
     ipcMain.handle('asset:empty-trash', () => wrap(() => assetsSvc.emptyTrash()))
-    // 重复 / 相似图片扫描（按 pHash / dHash 指纹聚类，结果只在渲染层会话内保存）
-    ipcMain.handle('similar:scan', () => wrap(() => similarSvc.scan()))
+    // 重复 / 相似图片检测：按当前范围（folderId=null 全库；数字=该文件夹整棵子树）
+    // 先独立补算缺失指纹（进度经 similar:progress 推给发起窗口），再聚类；结果只在渲染层会话内保存
+    ipcMain.handle('similar:scan', (e, { folderId } = {}) =>
+      wrap(() => {
+        const fid = typeof folderId === 'number' && Number.isInteger(folderId) ? folderId : null
+        return similarSvc.detectAndScan({ folderId: fid }, (p) => {
+          if (!e.sender.isDestroyed()) e.sender.send('similar:progress', p)
+        })
+      })
+    )
     ipcMain.handle('asset:rename', (_e, { id, name }) => wrap(() => assetsSvc.renameAsset(id, name)))
     /** 库内复制：在目标文件夹生成一份保留评分/喜欢/备注/标签的副本 */
     ipcMain.handle('asset:copy', (_e, { ids, folderId }) => wrap(() => assetsSvc.copyAssets(ids ?? [], folderId ?? null)))

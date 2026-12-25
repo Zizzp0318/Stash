@@ -234,9 +234,14 @@ contextBridge.exposeInMainWorld('stash', {
     scan: () => ipcRenderer.invoke('health:scan'),
     clean: () => ipcRenderer.invoke('health:clean')
   },
-  /** 重复 / 相似图片扫描（按感知指纹分组；删除动作复用 asset.trash，走回收站） */
+  /**
+   * 重复 / 相似图片检测（独立任务：按范围补算感知指纹后分组；删除复用 asset.trash，走回收站）。
+   * `opts.folderId`：null/省略 = 全库；数字 = 该文件夹及其子文件夹。
+   */
   similar: {
-    scan: () => ipcRenderer.invoke('similar:scan')
+    scan: (opts?: { folderId?: number | null }) => ipcRenderer.invoke('similar:scan', opts ?? {}),
+    /** 检测进度（补算指纹 done/total；phase='group' 表示指纹齐了、正在比对分组） */
+    onProgress: (cb: (d: unknown) => void) => subscribe('similar:progress', cb)
   },
   app: {
     info: () => ipcRenderer.invoke('app:info'),

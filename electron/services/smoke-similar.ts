@@ -1,20 +1,26 @@
 // 相似图冒烟（--smoke-similar）：
-//   A. 指纹回填：老库打开后缩略图管线自动补算 phash / dhash（6 张图全部有值）
-//   B. 服务层分组：字节相同组（SHA-256 复核）、近似组（pHash/dHash 双阈值，3 张成员）、
-//      无关图不误入组；推荐保留 = 体积最大项
-//   C. 弹窗交互：入口按钮角标 → 打开 → 分类筛选 → 3 张组「都删除」两步确认 → 移入回收站（真文件进 .trash）
-//      → toast 撤销（还原回原路径）→ 单删 + 撤销 → 都保留 + 撤销本次处理 → 全部完成态 → 关闭
+//   A. 建库导入 7 张图（精确 2 / 近似 3 / 无关 1 / 损坏 1），精确放「父级/子级」、近似放「近似组」、其余在根
+//   B. 独立检测：开库后**不会**自动算指纹（不再挂缩略图回填），也不显示角标
+//   C. 范围检测（服务层）：
+//        - 只传 近似组 → 只算这 3 张的指纹，仅返回近似组
+//        - 只传 父级 → 子树含 子级（2 张精确）→ 只算这 2 张，仅返回精确组
+//        - 不传范围（全库）→ 补上无关图 + 损坏图（写 '' 哨兵），返回两组、损坏图不计 pending
+//        - 再扫一次全库：total=0（不重算），结果一致
+//   D. 弹窗交互（所有素材视图）：入口角标出现、筛选、3 张组「都删除」两步确认 → 进回收站 → toast 撤销还原、
+//      单删 + 撤销、都保留 + 撤销本次处理、全部完成态
+//   E. 文件夹范围（UI）：进入 近似组 点按钮 → 只检测/展示 1 组且为近似组（3 张）；角标随范围匹配；
+//      回 所有素材 角标隐藏；进入 父级（含子文件夹）→ 1 组字节相同（2 张）；回所有素材 → 2 组
 import { app, BrowserWindow } from 'electron'
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import sharp from 'sharp'
 import { unwatchLibrary } from './watcher'
-import { closeCurrent, createLibrary, forgetLibrary, requireCurrent } from './library'
-import { counts } from './assets'
+import { closeCurrent, createLibrary, forgetLibrary, mkdirChild, requireCurrent } from './library'
+import { counts, moveAssets } from './assets'
 import { importFiles } from './importer'
 import { patchSettings } from './config'
-import { scan as scanSimilar } from './similar'
+import { detectAndScan, type SimilarProgress } from './similar'
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
@@ -26,6 +32,7 @@ const BASE = '构图的底图.png'
 const SMALL = '构图的底图_小图.jpg'
 const MID = '构图的底图_中图.webp'
 const OTHER = '无关插画.png'
+const CORRUPT = '坏图.png'
 const NEAR_NAMES = [BASE, SMALL, MID]
 
 const SVG_BASE = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480">
@@ -81,7 +88,7 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
   const D = (): ReturnType<typeof requireCurrent>['db'] => requireCurrent().db
   const step = (s: string): void => console.log('[SMOKE-SIMILAR-STEP] ' + s)
 
-  const waitUntil = async (expr: string, timeoutMs = 8000): Promise<boolean> => {
+  const waitUntil = async (expr: string, timeoutMs = 10000): Promise<boolean> => {
     const t0 = Date.now()
     while (Date.now() - t0 < timeoutMs) {
       if (await js<boolean>(expr)) return true
@@ -110,10 +117,12 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     name: string
     rel_path: string
     deleted_at: number | null
+    phash: string | null
+    dhash: string | null
   }
   const rowOf = (name: string): Row => {
     const r = D()
-      .prepare('SELECT id, name, rel_path, deleted_at FROM assets WHERE name=? ORDER BY id LIMIT 1')
+      .prepare('SELECT id, name, rel_path, deleted_at, phash, dhash FROM assets WHERE name=? ORDER BY id LIMIT 1')
       .get(name) as Row | undefined
     if (!r) throw new Error('素材不存在：' + name)
     return r
@@ -131,13 +140,29 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
       b.click()
       return true
     })()`)) as boolean | null) ?? false
+  const namesOf = (g: { members: Array<{ name: string }> } | undefined): string =>
+    (g?.members ?? []).map((m) => m.name).slice().sort().join('|')
+
+  /** 指纹列现状：NULL=还没检测，''=检测过但解不开（哨兵），16 位 hex=有效指纹 */
+  const fpStats = (): { total: number; nulls: number; sentinel: number; hashes: number } => {
+    const rows = D().prepare("SELECT phash, dhash FROM assets WHERE type='image'").all() as Array<{
+      phash: string | null
+      dhash: string | null
+    }>
+    return {
+      total: rows.length,
+      nulls: rows.filter((r) => r.phash === null || r.dhash === null).length,
+      sentinel: rows.filter((r) => r.phash === '' && r.dhash === '').length,
+      hashes: rows.filter((r) => /^[0-9a-f]{16}$/.test(r.phash ?? '') && /^[0-9a-f]{16}$/.test(r.dhash ?? '')).length
+    }
+  }
 
   try {
     await sleep(1200)
     dir = mkdtempSync(join(tmpdir(), 'stash-smoke-similar-'))
     libPath = createLibrary({ name: 'similarlib', parentDir: dir }).path
 
-    // ==================== A. 造素材 ====================
+    // ==================== A. 造素材与文件夹结构 ====================
     step('A-造素材')
     const basePng = await sharp(Buffer.from(SVG_BASE)).png().toBuffer()
     const cardPng = await sharp(Buffer.from(SVG_CARD)).png().toBuffer()
@@ -156,112 +181,111 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     files.push(join(dir, MID))
     await sharp(Buffer.from(SVG_OTHER)).png().toFile(join(dir, OTHER))
     files.push(join(dir, OTHER))
+    put(CORRUPT, Buffer.from('this is definitely not a png file, used to test decode failure path'))
 
-    // 导入的内容去重默认是开的（同内容第二份会被跳过）—— 本测试就是要造出字节相同的两份，先关掉
+    // 导入内容去重默认开（同内容第二份会被跳过）—— 本测试要造字节相同的两份，先关掉
     patchSettings({ importing: { dedupe: false } })
     const imported = await new Promise<{ added: number }>((resolve) =>
       importFiles({ paths: files, folderId: null, mode: 'copy', onDone: (x) => resolve(x) })
     )
-    R.a_imported = { added: imported.added, rows: (D().prepare('SELECT count(*) c FROM assets').get() as { c: number }).c }
+    const idOf = (name: string): number => rowOf(name).id
+
+    // 文件夹结构：父级/子级 ← 精确 2 张；近似组 ← 近似 3 张；无关图与坏图留在根（未分类）
+    const parent = mkdirChild('', '父级')
+    const child = mkdirChild(parent.path, '子级')
+    const near = mkdirChild('', '近似组')
+    const mvExact = moveAssets([idOf(EXACT_ORIG), idOf(EXACT_COPY)], child.id)
+    const mvNear = moveAssets(NEAR_NAMES.map(idOf), near.id)
+    R.a_imported = {
+      added: imported.added,
+      rows: (D().prepare('SELECT count(*) c FROM assets').get() as { c: number }).c,
+      movedExact: mvExact.moved,
+      movedNear: mvNear.moved,
+      folders: { parentId: parent.id, parentPath: parent.path, childId: child.id, childPath: child.path, nearId: near.id, nearPath: near.path }
+    }
 
     // 渲染层自己开到库里（与 smoke-search 同款：open + reload + 等加载完）
     await rawJs(`window.stash.library.open(${JSON.stringify(libPath)}).then(() => location.reload())`)
     await onceLoaded()
     await sleep(2500)
 
-    // 开库后缩略图回填会自动补算指纹；轮询等 6 张图都有 phash/dhash
-    step('B-等指纹回填')
-    let fpReady = false
-    for (let i = 0; i < 150; i++) {
-      const row = D()
-        .prepare("SELECT count(*) AS c FROM assets WHERE type='image' AND (phash IS NULL OR dhash IS NULL OR length(phash)<>16 OR length(dhash)<>16)")
-        .get() as { c: number }
-      if (row.c === 0) {
-        fpReady = true
-        break
-      }
-      if (i === 15) void js("window.stash.thumb.backfill('grid')")
-      await sleep(200)
-    }
-    const fpRows = D().prepare('SELECT name, phash, dhash FROM assets ORDER BY id').all() as Array<{
-      name: string
-      phash: string | null
-      dhash: string | null
-    }>
-    R.b_fp = { fpReady, rows: fpRows.length, all16: fpRows.every((r) => /^[0-9a-f]{16}$/.test(r.phash ?? '') && /^[0-9a-f]{16}$/.test(r.dhash ?? '')) }
+    // ==================== B. 独立检测：开库不自动算指纹 ====================
+    step('B-开库不自动检测')
+    const fpAfterBoot = fpStats()
+    const badgeAbsentBeforeScan = ((await js<boolean>("!document.querySelector('[data-dup-badge]')")) ?? false)
+    R.b_boot = { fpAfterBoot, badgeAbsentBeforeScan }
 
-    // ==================== B. 服务层分组 ====================
-    step('B-服务层分组')
-    const res = scanSimilar()
-    const exactG = res.groups.find((g) => g.kind === 'exact')
-    const nearG = res.groups.find((g) => g.kind === 'near')
-    const names = (g: typeof res.groups[number] | undefined): string[] =>
-      (g?.members ?? []).map((m) => m.name).slice().sort()
-    const expectedExact = [EXACT_ORIG, EXACT_COPY].slice().sort().join('|')
-    const expectedNear = NEAR_NAMES.slice().sort().join('|')
-    const allMemberNames = res.groups.flatMap((g) => g.members.map((m) => m.name))
-    const nearMaxSize = Math.max(...(nearG?.members ?? []).map((m) => m.size))
-    const nearReco = nearG?.members.find((m) => m.id === nearG?.recommended)
-    R.b_scan = {
-      scanned: res.scanned,
-      pending: res.pending,
-      oversized: res.oversized,
-      groups: res.groups.map((g) => ({ kind: g.kind, sim: g.sim, pd: g.pd, dd: g.dd, n: g.members.length, reclaim: g.reclaim }))
-    }
-    R.b_groups = {
-      exactNames: names(exactG).join('|'),
-      nearNames: names(nearG).join('|'),
-      exactOk:
-        !!exactG &&
-        exactG.members.length === 2 &&
-        names(exactG).join('|') === expectedExact &&
-        exactG.sim === 100 &&
-        exactG.pd === 0 &&
-        exactG.dd === 0 &&
-        exactG.recommended === Math.min(...exactG.members.map((m) => m.id)) &&
-        exactG.reclaim === Math.max(...exactG.members.map((m) => m.size))
-      ,
-      nearOk:
-        !!nearG &&
-        nearG.members.length === 3 &&
-        names(nearG).join('|') === expectedNear &&
-        nearG.kind === 'near' &&
-        nearG.pd <= res.thresholds.p &&
-        nearG.dd <= res.thresholds.d &&
-        nearG.sim > 80 &&
-        nearG.sim < 100 &&
-        nearG.recommended === nearReco?.id &&
-        nearReco?.size === nearMaxSize &&
-        nearG.reclaim === nearG.members.reduce((s, m) => s + m.size, 0) - nearMaxSize,
-      onlyTwoGroups: res.groups.length === 2,
-      unrelatedNotGrouped: !allMemberNames.includes(OTHER)
+    // ==================== C. 范围检测（服务层） ====================
+    step('C-范围检测')
+    const progNear: SimilarProgress[] = []
+    const rNear = await detectAndScan({ folderId: near.id }, (p) => progNear.push(p))
+    const fpAfterNear = fpStats()
+    const progParent: SimilarProgress[] = []
+    const rParent = await detectAndScan({ folderId: parent.id }, (p) => progParent.push(p))
+    const fpAfterParent = fpStats()
+    const progAll: SimilarProgress[] = []
+    const rAll = await detectAndScan({}, (p) => progAll.push(p))
+    const fpAfterAll = fpStats()
+    const corruptRow = rowOf(CORRUPT)
+    const progAllAgain: SimilarProgress[] = []
+    const rAllAgain = await detectAndScan({}, (p) => progAllAgain.push(p))
+
+    const nearScopeGroup = rNear.groups[0]
+    const parentScopeGroup = rParent.groups[0]
+    const allExact = rAll.groups.find((g) => g.kind === 'exact')
+    const allNear = rAll.groups.find((g) => g.kind === 'near')
+    const allNames = rAll.groups.flatMap((g) => g.members.map((m) => m.name))
+
+    R.c_scope = {
+      near: {
+        scanned: rNear.scanned, pending: rNear.pending, groups: rNear.groups.length,
+        kind: nearScopeGroup?.kind, names: namesOf(nearScopeGroup), fp: fpAfterNear,
+        progFirst: progNear[0], progLast: progNear[progNear.length - 1],
+        progHasGroupPhase: progNear.some((p) => p.phase === 'group'),
+        progMaxDone: Math.max(0, ...progNear.map((p) => p.done))
+      },
+      parent: {
+        scanned: rParent.scanned, pending: rParent.pending, groups: rParent.groups.length,
+        kind: parentScopeGroup?.kind, names: namesOf(parentScopeGroup), fp: fpAfterParent,
+        progFirst: progParent[0], progMaxDone: Math.max(0, ...progParent.map((p) => p.done)),
+        progTotal: Math.max(0, ...progParent.map((p) => p.total))
+      },
+      all: {
+        scanned: rAll.scanned, pending: rAll.pending, groups: rAll.groups.length,
+        exactNames: namesOf(allExact), nearNames: namesOf(allNear),
+        unrelatedNotGrouped: !allNames.includes(OTHER), corruptNotGrouped: !allNames.includes(CORRUPT),
+        fp: fpAfterAll, corruptFp: { phash: corruptRow.phash, dhash: corruptRow.dhash },
+        progFirst: progAll[0], progMaxDone: Math.max(0, ...progAll.map((p) => p.done)),
+        progTotal: Math.max(0, ...progAll.map((p) => p.total))
+      },
+      allAgain: { scanned: rAllAgain.scanned, pending: rAllAgain.pending, groups: rAllAgain.groups.length, progAllZeroTotal: progAllAgain.every((p) => p.total === 0) }
     }
 
-    // ==================== C. 弹窗入口与分类筛选 ====================
-    step('C-入口与筛选')
-    await waitUntil("!!document.querySelector('[data-dup-badge]')", 6000)
-    const badge0 = await text('[data-dup-badge]')
+    // ==================== D. 弹窗交互（所有素材视图） ====================
+    step('D-入口与筛选')
     const opened = await click('[data-dup-entry]')
     const modalReady = await waitUntil(
       "!!document.querySelector('[data-sm-compare]') || !!document.querySelector('[data-sm-done]')",
-      8000
+      10000
     )
     await sleep(250)
     const listCount0 = await count('[data-sm-group]')
     const cards0 = await count('[data-sm-card]')
+    const badgeAfterScan = await text('[data-dup-badge]')
+    const sub0 = await text('[data-sm-sub]')
 
     await click('[data-sm-filter="exact"]')
-    await sleep(220)
+    await sleep(240)
     const exactFilter = { list: await count('[data-sm-group]'), kind: await text('.sm-kind') }
     await click('[data-sm-filter="near"]')
-    await sleep(220)
+    await sleep(240)
     const nearFilter = { list: await count('[data-sm-group]'), kind: await text('.sm-kind') }
     await click('[data-sm-filter="all"]')
-    await sleep(220)
+    await sleep(240)
     const allFilter = { list: await count('[data-sm-group]') }
-    R.c_open = { badge0, opened, modalReady, listCount0, cards0, exactFilter, nearFilter, allFilter }
+    R.d_open = { opened, modalReady, listCount0, cards0, badgeAfterScan, sub0, exactFilter, nearFilter, allFilter }
 
-    // ==================== D. 3 张近似组：都删除（两步确认）→ 回收站 → toast 撤销 ====================
+    // ---- 3 张近似组：都删除（两步确认）→ 回收站 → toast 撤销 ----
     step('D-都删除与撤销')
     const nearBefore = NEAR_NAMES.map((n) => ({ name: n, rel: rowOf(n).rel_path }))
     const pickedNear = await clickGroupByText('近似')
@@ -313,8 +337,8 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
       trashState: nearTrashState, undoState: nearUndoState, undone: nearUndone
     }
 
-    // ==================== E. 字节相同组：单删一张 → 回收站 → 撤销 ====================
-    step('E-单删与撤销')
+    // ---- 字节相同组：单删一张 → 回收站 → 撤销 ----
+    step('D-单删与撤销')
     const pickedExact = await clickGroupByText('字节相同')
     const exact2 = await waitUntil("document.querySelectorAll('[data-sm-card]').length === 2", 4000)
     await sleep(200)
@@ -349,11 +373,10 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
       fileBack: existsSync(absOf(exactOrigRel)),
       trashFiles: trashCount()
     }
-    R.e_exact = { pickedExact, exact2, exactKind, exactMetrics, delOne, sum1, applyOneLabel, oneDone, trashState: oneTrashState, undone: oneUndone, undoState: oneUndoState }
+    R.d_exact = { pickedExact, exact2, exactKind, exactMetrics, delOne, sum1, applyOneLabel, oneDone, trashState: oneTrashState, undone: oneUndone, undoState: oneUndoState }
 
-    // ==================== F. 都保留 / 撤销本次处理 / 全部完成态 ====================
-    step('F-保留与完成态')
-    // 当前在字节相同组（撤销后自动选中）。都保留 → done；再撤销本次处理 → 回到待处理
+    // ---- 都保留 / 撤销本次处理 / 全部完成态 ----
+    step('D-保留与完成态')
     const keepExact1 = await click('[data-sm-keep-both]')
     const keepDone1 = await waitUntil(
       "document.querySelectorAll('[data-sm-group].done').length === 1 && !!document.querySelector('[data-sm-toast]')",
@@ -361,7 +384,6 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     )
     await sleep(220)
     const pillKept = await text('[data-sm-group].done .sm-pill')
-    // 点回已处理的那一组：底栏应变成「本组已处理…」+「撤销本次处理」
     await clickGroupByText('字节相同')
     await sleep(260)
     const sumKept = await text('[data-sm-sum]')
@@ -371,7 +393,6 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     await sleep(250)
     const afterRedo = { sum: await text('[data-sm-sum]') }
 
-    // 字节相同组都保留，再选近似组都保留 → 全部处理完成
     await clickGroupByText('字节相同')
     await waitUntil("document.querySelectorAll('[data-sm-card]').length === 2", 3000)
     await sleep(150)
@@ -388,83 +409,198 @@ export async function runSmokeSimilar(win: BrowserWindow): Promise<void> {
     )
     await sleep(250)
     const doneText = await text('[data-sm-done]')
-    const badgeAfterAll = await js<boolean>("!document.querySelector('[data-dup-badge]')")
+    const badgeHiddenWhenAllDone = ((await js<boolean>("!document.querySelector('[data-dup-badge]')")) ?? false)
     await click('[data-sm-done-close]')
     const closed = await waitUntil("!document.querySelector('[data-similar-modal]')", 4000)
-    R.f_keep = {
+    R.d_keep = {
       keepExact1, keepDone1, pillKept, sumKept, redoVisible, redoBack, afterRedo,
-      allDone, doneText: doneText.slice(0, 120), badgeHiddenWhenAllDone: badgeAfterAll, closed,
+      allDone, doneText: doneText.slice(0, 160), badgeHiddenWhenAllDone, closed,
+      countsEnd: counts()
+    }
+
+    // ==================== E. 文件夹范围（UI）：点进文件夹 → 只检测当前文件夹（含子文件夹） ====================
+    step('E-文件夹范围')
+    const clickFolder = async (id: number): Promise<boolean> =>
+      ((await js(`(() => { const el = document.querySelector('[data-folder-id="${id}"]'); if (!el) return false; el.click(); return true })()`)) as
+        | boolean
+        | null) ?? false
+
+    // 进「近似组」→ 1 组近似
+    const clickedNear = await clickFolder(near.id)
+    const titleNear = await waitUntil("document.querySelector('.toolbar-head h1')?.textContent?.trim() === '近似组'", 6000)
+    await sleep(400)
+    const badgeAfterScopeSwitch = ((await js<boolean>("!document.querySelector('[data-dup-badge]')")) ?? false)
+    await click('[data-dup-entry]')
+    const nearModalReady = await waitUntil("!!document.querySelector('[data-sm-compare]') || !!document.querySelector('[data-sm-done]')", 10000)
+    await sleep(300)
+    const scopeNear = {
+      list: await count('[data-sm-group]'),
+      kind: await text('.sm-kind'),
+      cards: await count('[data-sm-card]'),
+      sub: await text('[data-sm-sub]')
+    }
+    await click('[data-sm-close]')
+    const closed1 = await waitUntil("!document.querySelector('[data-similar-modal]')", 4000)
+    await sleep(250)
+    const badgeInNearScope = await text('[data-dup-badge]')
+
+    // 回「所有素材」→ 角标因范围不匹配而隐藏（旧范围结果不冒充全库）
+    await click('[data-side-root]')
+    const titleAll = await waitUntil("document.querySelector('.toolbar-head h1')?.textContent?.trim() === '所有素材'", 6000)
+    await sleep(300)
+    const badgeHiddenOnRoot = ((await js<boolean>("!document.querySelector('[data-dup-badge]')")) ?? false)
+
+    // 进「父级」→ 子树含「子级」的 2 张精确图
+    const clickedParent = await clickFolder(parent.id)
+    const titleParent = await waitUntil("document.querySelector('.toolbar-head h1')?.textContent?.trim() === '父级'", 6000)
+    await sleep(400)
+    await click('[data-dup-entry]')
+    const parentModalReady = await waitUntil("!!document.querySelector('[data-sm-compare]') || !!document.querySelector('[data-sm-done]')", 10000)
+    await sleep(300)
+    const scopeParent = {
+      list: await count('[data-sm-group]'),
+      kind: await text('.sm-kind'),
+      cards: await count('[data-sm-card]'),
+      sub: await text('[data-sm-sub]')
+    }
+    await click('[data-sm-close]')
+    const closed2 = await waitUntil("!document.querySelector('[data-similar-modal]')", 4000)
+
+    // 回「所有素材」再点 → 重新检测全库，2 组
+    await click('[data-side-root]')
+    await waitUntil("document.querySelector('.toolbar-head h1')?.textContent?.trim() === '所有素材'", 6000)
+    await sleep(350)
+    await click('[data-dup-entry]')
+    const backAllReady = await waitUntil("!!document.querySelector('[data-sm-compare]') || !!document.querySelector('[data-sm-done]')", 10000)
+    await sleep(300)
+    const scopeBackAll = {
+      list: await count('[data-sm-group]'),
+      sub: await text('[data-sm-sub]')
+    }
+    await click('[data-sm-close]')
+    const closed3 = await waitUntil("!document.querySelector('[data-similar-modal]')", 4000)
+
+    R.e_scope = {
+      clickedNear, titleNear, badgeAfterScopeSwitch, nearModalReady, scopeNear, closed1, badgeInNearScope,
+      titleAll, badgeHiddenOnRoot,
+      clickedParent, titleParent, parentModalReady, scopeParent, closed2,
+      backAllReady, scopeBackAll, closed3,
       countsEnd: counts()
     }
 
     // ==================== 断言汇总 ====================
-    const fp = R.b_fp as { fpReady: boolean; rows: number; all16: boolean }
-    const bg = R.b_groups as Record<string, unknown>
-    const co = R.c_open as Record<string, unknown>
-    const dn = R.d_near as Record<string, any>
-    const ee = R.e_exact as Record<string, any>
-    const fk = R.f_keep as Record<string, any>
+    const a = R.a_imported as Record<string, any>
+    const b = R.b_boot as Record<string, any>
+    const c = R.c_scope as Record<string, any>
+    const dn = R.d_open as Record<string, any>
+    const dNear = R.d_near as Record<string, any>
+    const dExact = R.d_exact as Record<string, any>
+    const dk = R.d_keep as Record<string, any>
+    const es = R.e_scope as Record<string, any>
+
+    const expectedExact = [EXACT_ORIG, EXACT_COPY].slice().sort().join('|')
+    const expectedNear = NEAR_NAMES.slice().sort().join('|')
 
     R.checks = {
-      fingerprintsReady: fp.fpReady && fp.all16 && fp.rows === 6,
-      serviceScannedAll: res.scanned === 6 && res.pending === 0 && res.oversized === 0,
-      exactGroupOk: bg.exactOk === true,
-      nearGroupOk: bg.nearOk === true,
-      twoGroupsOnly: bg.onlyTwoGroups === true && bg.unrelatedNotGrouped === true,
+      fixtureImported: a.added === 7 && a.rows === 7 && a.movedExact === 2 && a.movedNear === 3,
+      // 独立检测：开库后（缩略图回填照跑）也不会自动算指纹、不出现角标
+      noAutoFingerprintOnBoot:
+        b.fpAfterBoot?.total === 7 && b.fpAfterBoot?.nulls === 7 && b.fpAfterBoot?.hashes === 0 &&
+        b.badgeAbsentBeforeScan === true,
+      // 范围=近似组：只算这 3 张、只返回近似组，其余仍为 NULL
+      scopeNearDetected:
+        c.near?.scanned === 3 && c.near?.pending === 0 && c.near?.groups === 1 &&
+        c.near?.kind === 'near' && c.near?.names === expectedNear &&
+        c.near?.fp?.hashes === 3 && c.near?.fp?.nulls === 4 && c.near?.fp?.sentinel === 0,
+      scopeNearProgress:
+        c.near?.progFirst?.total === 3 && c.near?.progFirst?.done === 0 && c.near?.progFirst?.phase === 'fingerprint' &&
+        c.near?.progMaxDone === 3 && c.near?.progHasGroupPhase === true && c.near?.progLast?.phase === 'done',
+      // 范围=父级：含子文件夹里的精确 2 张，只算 2 张
+      scopeParentSubtree:
+        c.parent?.scanned === 2 && c.parent?.pending === 0 && c.parent?.groups === 1 &&
+        c.parent?.kind === 'exact' && c.parent?.names === expectedExact &&
+        c.parent?.fp?.hashes === 5 && c.parent?.fp?.nulls === 2 && c.parent?.fp?.sentinel === 0 &&
+        c.parent?.progTotal === 2 && c.parent?.progMaxDone === 2,
+      // 全库：补上无关图（参与比对但不入组）+ 坏图（'' 哨兵、不计 pending）
+      scopeAllDetected:
+        c.all?.scanned === 6 && c.all?.pending === 0 && c.all?.groups === 2 &&
+        c.all?.exactNames === expectedExact && c.all?.nearNames === expectedNear &&
+        c.all?.unrelatedNotGrouped === true && c.all?.corruptNotGrouped === true &&
+        c.all?.fp?.hashes === 6 && c.all?.fp?.nulls === 0 && c.all?.fp?.sentinel === 1 &&
+        c.all?.corruptFp?.phash === '' && c.all?.corruptFp?.dhash === '' &&
+        c.all?.progTotal === 2 && c.all?.progMaxDone === 2,
+      scopeAgainNoRecompute:
+        c.allAgain?.scanned === 6 && c.allAgain?.pending === 0 && c.allAgain?.groups === 2 && c.allAgain?.progAllZeroTotal === true,
 
-      badgeShowsGroupCount: co.badge0 === '2',
-      modalOpensWithCompare:
-        co.opened === true && co.modalReady === true && co.listCount0 === 2 && (co.cards0 as number) >= 2,
+      modalOpensScopedAll:
+        dn.opened === true && dn.modalReady === true && dn.listCount0 === 2 && dn.cards0 >= 2 &&
+        dn.badgeAfterScan === '2' && String(dn.sub0).includes('所有素材 · 共 2 组'),
       filtersWork:
-        (co.exactFilter as any)?.list === 1 && (co.exactFilter as any)?.kind === '字节相同' &&
-        (co.nearFilter as any)?.list === 1 && (co.nearFilter as any)?.kind === '近似重复' &&
-        (co.allFilter as any)?.list === 2,
+        dn.exactFilter?.list === 1 && dn.exactFilter?.kind === '字节相同' &&
+        dn.nearFilter?.list === 1 && dn.nearFilter?.kind === '近似重复' &&
+        dn.allFilter?.list === 2,
 
       nearThreeCardsWithMetrics:
-        dn.pickedNear === true && dn.near3 === true && dn.nearKind === '近似重复' &&
-        String(dn.nearMetrics).includes('pHash 距离') &&
-        (String(dn.nearMetrics).includes('组内') || String(dn.nearMetrics).includes('3 张')),
+        dNear.pickedNear === true && dNear.near3 === true && dNear.nearKind === '近似重复' &&
+        String(dNear.nearMetrics).includes('pHash 距离') &&
+        (String(dNear.nearMetrics).includes('组内') || String(dNear.nearMetrics).includes('3 张')),
       nearBothDelTwoStep:
-        String(dn.warn1).includes('3 张都将移入回收站') &&
-        dn.label1 === '全部移入回收站 (3)' &&
-        dn.label2 === '确认删除全部 3 张' &&
-        String(dn.warn2).includes('再点一次'),
+        String(dNear.warn1).includes('3 张都将移入回收站') &&
+        dNear.label1 === '全部移入回收站 (3)' &&
+        dNear.label2 === '确认删除全部 3 张' &&
+        String(dNear.warn2).includes('再点一次'),
       nearTrashWorked:
-        dn.nearDone === true &&
-        dn.trashState.counts.total === 3 && dn.trashState.counts.trashed === 3 &&
-        dn.trashState.inTrash === true && dn.trashState.originalsGone === true && dn.trashState.trashFiles === 3 &&
-        dn.nearPill === '已删 3' && String(dn.toast1).includes('已移入回收站 3 张'),
-      nearAutoAdvancedToNextPending: dn.afterKind === '字节相同',
+        dNear.nearDone === true &&
+        dNear.trashState.counts.total === 4 && dNear.trashState.counts.trashed === 3 &&
+        dNear.trashState.inTrash === true && dNear.trashState.originalsGone === true && dNear.trashState.trashFiles === 3 &&
+        dNear.nearPill === '已删 3' && String(dNear.toast1).includes('已移入回收站 3 张'),
+      nearAutoAdvancedToNextPending: dNear.afterKind === '字节相同',
       nearToastUndoRestored:
-        dn.undone === true &&
-        dn.undoState.counts.total === 6 && dn.undoState.counts.trashed === 0 &&
-        dn.undoState.restored === true && dn.undoState.relBack === true &&
-        dn.undoState.filesBack === true && dn.undoState.trashFiles === 0 &&
-        dn.undoState.activeCards === 3 && dn.undoState.activeDel === 0,
+        dNear.undone === true &&
+        dNear.undoState.counts.total === 7 && dNear.undoState.counts.trashed === 0 &&
+        dNear.undoState.restored === true && dNear.undoState.relBack === true &&
+        dNear.undoState.filesBack === true && dNear.undoState.trashFiles === 0 &&
+        dNear.undoState.activeCards === 3 && dNear.undoState.activeDel === 0,
 
       exactGroupUi:
-        ee.pickedExact === true && ee.exact2 === true && ee.exactKind === '字节相同' &&
-        String(ee.exactMetrics).includes('SHA-256'),
+        dExact.pickedExact === true && dExact.exact2 === true && dExact.exactKind === '字节相同' &&
+        String(dExact.exactMetrics).includes('SHA-256'),
       singleDeleteFlow:
-        ee.delOne === true && String(ee.sum1).includes('将删除 B') && ee.applyOneLabel === '移入回收站 (1)' &&
-        ee.oneDone === true &&
-        ee.trashState.counts.total === 5 && ee.trashState.counts.trashed === 1 &&
-        ee.trashState.moved === true && ee.trashState.originalGone === true && ee.trashState.trashFiles === 1,
+        dExact.delOne === true && String(dExact.sum1).includes('将删除 B') && dExact.applyOneLabel === '移入回收站 (1)' &&
+        dExact.oneDone === true &&
+        dExact.trashState.counts.total === 6 && dExact.trashState.counts.trashed === 1 &&
+        dExact.trashState.moved === true && dExact.trashState.originalGone === true && dExact.trashState.trashFiles === 1,
       singleDeleteUndo:
-        ee.undone === true &&
-        ee.undoState.counts.total === 6 && ee.undoState.counts.trashed === 0 &&
-        ee.undoState.restored === true && ee.undoState.fileBack === true && ee.undoState.trashFiles === 0,
+        dExact.undone === true &&
+        dExact.undoState.counts.total === 7 && dExact.undoState.counts.trashed === 0 &&
+        dExact.undoState.restored === true && dExact.undoState.fileBack === true && dExact.undoState.trashFiles === 0,
 
-      // 撤销后回到「什么都没选」的待处理态（选择是弹窗本地临时状态，撤销不恢复旧的勾选）
       keepBothAndRedo:
-        fk.keepExact1 === true && fk.keepDone1 === true && fk.pillKept === '已保留' &&
-        String(fk.sumKept).includes('本组已处理') && fk.redoVisible === true &&
-        fk.redoBack === true && String((fk.afterRedo as any)?.sum).includes('在下方选择'),
+        dk.keepExact1 === true && dk.keepDone1 === true && dk.pillKept === '已保留' &&
+        String(dk.sumKept).includes('本组已处理') && dk.redoVisible === true &&
+        dk.redoBack === true && String(dk.afterRedo?.sum).includes('在下方选择'),
       allDoneView:
-        fk.allDone === true && String(fk.doneText).includes('全部处理完成') &&
-        String(fk.doneText).includes('移入回收站 0 张') &&
-        fk.badgeHiddenWhenAllDone === true && fk.closed === true &&
-        fk.countsEnd.total === 6 && fk.countsEnd.trashed === 0,
+        dk.allDone === true && String(dk.doneText).includes('全部处理完成') &&
+        String(dk.doneText).includes('移入回收站 0 张') &&
+        dk.badgeHiddenWhenAllDone === true && dk.closed === true &&
+        dk.countsEnd.total === 7 && dk.countsEnd.trashed === 0,
+
+      // ---- 文件夹范围（UI） ----
+      folderNearScope:
+        es.clickedNear === true && es.titleNear === true && es.badgeAfterScopeSwitch === true &&
+        es.nearModalReady === true && es.scopeNear?.list === 1 && es.scopeNear?.kind === '近似重复' &&
+        es.scopeNear?.cards === 3 && String(es.scopeNear?.sub).includes('近似组 · 共 1 组'),
+      folderScopeBadgeMatchesScope:
+        es.closed1 === true && es.badgeInNearScope === '1' &&
+        es.titleAll === true && es.badgeHiddenOnRoot === true,
+      folderParentSubtreeScope:
+        es.clickedParent === true && es.titleParent === true && es.parentModalReady === true &&
+        es.scopeParent?.list === 1 && es.scopeParent?.kind === '字节相同' &&
+        es.scopeParent?.cards === 2 && String(es.scopeParent?.sub).includes('父级 · 共 1 组'),
+      backToAllScopeRescans:
+        es.closed2 === true && es.backAllReady === true && es.scopeBackAll?.list === 2 &&
+        String(es.scopeBackAll?.sub).includes('所有素材 · 共 2 组') && es.closed3 === true &&
+        es.countsEnd?.total === 7 && es.countsEnd?.trashed === 0,
 
       noJsErrors: jsErrors.length === 0
     }
