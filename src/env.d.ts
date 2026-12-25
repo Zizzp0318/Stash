@@ -678,6 +678,8 @@ export interface StashSimilarGroup {
   dd: number
   /** CNN 模式：组内最远一对的余弦相似度（0.9~1） */
   cos?: number
+  /** 结构模式：组内最差一对的结构差异百分比 */
+  structDiff?: number
   /** ≥2 张；推荐保留的排最前 */
   members: StashSimilarItem[]
   /** 推荐保留的 member id */
@@ -686,7 +688,7 @@ export interface StashSimilarGroup {
   reclaim: number
 }
 
-export type StashSimilarMode = 'hash' | 'cnn'
+export type StashSimilarMode = 'hash' | 'cnn' | 'struct'
 
 export interface StashSimilarScanResult {
   groups: StashSimilarGroup[]
@@ -699,7 +701,7 @@ export interface StashSimilarScanResult {
   tookMs: number
   /** 本次检测方式 */
   mode: StashSimilarMode
-  thresholds: { p: number; d: number; cosine?: number }
+  thresholds: { p: number; d: number; cosine?: number; structDiff?: number }
 }
 
 export interface StashSimilarProgress {
@@ -729,13 +731,15 @@ export interface StashSimilarApi {
   /**
    * 独立检测重复 / 相似图片：先补算范围内缺失的感知指纹（CNN 模式再补 AI 特征），再分组。
    * `opts.folderId`：null/省略 = 全库（所有素材）；数字 = 该文件夹及子文件夹。
-   * `opts.mode`：hash（默认，快）| cnn（imagededup MobileNetV3 特征，需先安装组件）。
+   * `opts.mode`：hash（默认，感知指纹）| struct（AntiDupl 风格灰度 MSE/SSIM）| cnn（需组件）。
    * `opts.colorVeto`：CNN 模式下是否用颜色签名否决配色差过大的候选（默认 true）。
+   * `opts.structDiff`：结构模式的差异百分比阈值（默认 3）。
    */
   scan: (opts?: {
     folderId?: number | null
     mode?: StashSimilarMode
     colorVeto?: boolean
+    structDiff?: number
   }) => Promise<{ ok: boolean; data?: StashSimilarScanResult; error?: string }>
   /** 检测进度（补指纹 / 算特征阶段 done/total） */
   onProgress: (cb: (d: StashSimilarProgress) => void) => () => void

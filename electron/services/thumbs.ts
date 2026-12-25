@@ -897,7 +897,7 @@ export async function computePalette(abs: string, ext = ''): Promise<string | nu
 export async function computePerceptual(
   abs: string,
   ext = ''
-): Promise<{ phash: string; dhash: string; chash: string } | null> {
+): Promise<{ phash: string; dhash: string; chash: string; g32: Buffer } | null> {
   try {
     const { data, info } = await (await openImageSource(abs, ext))
       .rotate()
@@ -922,7 +922,7 @@ export async function computePerceptual(
       gray[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b)
     }
     const { phash, dhash } = perceptualHashes(gray)
-    return { phash, dhash, chash: colorSignature(rgb, 32, 32) }
+    return { phash, dhash, chash: colorSignature(rgb, 32, 32), g32: Buffer.from(gray) }
   } catch {
     return null
   }

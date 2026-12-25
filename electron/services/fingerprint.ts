@@ -184,3 +184,103 @@ export function colorDistance(a: string, b: string): number {
   }
   return sum / len
 }
+
+/* ==================== 结构比对（AntiDupl 风格：32×32 灰度 + 16 格粗筛 + MSE/SSIM） ==================== */
+
+/** 结构比对使用的灰度缩略图边长（与感知指纹同一次解码得到） */
+export const STRUCT_GRAY_N = 32
+export const STRUCT_GRAY_LEN = STRUCT_GRAY_N * STRUCT_GRAY_N
+const STRUCT_FAST_N = 4
+const STRUCT_FAST_LEN = STRUCT_FAST_N * STRUCT_FAST_N
+
+/** 合法性：32×32 灰度（1024 字节） */
+export function isGray32(v: unknown): v is Uint8Array {
+  return v instanceof Uint8Array && v.length === STRUCT_GRAY_LEN
+}
+
+/** 32×32 灰度 → 4×4 共 16 个分块均值（AntiDupl 的 fast 快速筛） */
+export function structFastCells(gray: Uint8Array): Uint8Array {
+  if (gray.length < STRUCT_GRAY_LEN) throw new Error('ERR_GRAY_SIZE')
+  const out = new Uint8Array(STRUCT_FAST_LEN)
+  let o = 0
+  for (let by = 0; by < STRUCT_FAST_N; by++) {
+    const y0 = by * 8
+    for (let bx = 0; bx < STRUCT_FAST_N; bx++) {
+      const x0 = bx * 8
+      let sum = 0
+      for (let y = y0; y < y0 + 8; y++) {
+        const base = y * STRUCT_GRAY_N + x0
+        for (let x = 0; x < 8; x++) sum += gray[base + x]
+      }
+      out[o++] = Math.round(sum / 64)
+    }
+  }
+  return out
+}
+
+/** 16 格均值的 RMSE 百分比（0..100）：粗筛用，先挡掉明显不同的候选 */
+export function structFastDiffPercent(a: Uint8Array, b: Uint8Array): number {
+  if (a.length !== STRUCT_FAST_LEN || b.length !== STRUCT_FAST_LEN) return 100
+  let sum = 0
+  for (let i = 0; i < STRUCT_FAST_LEN; i++) {
+    const d = a[i] - b[i]
+    sum += d * d
+  }
+  return Math.sqrt(sum / (STRUCT_FAST_LEN * 255 * 255)) * 100
+}
+
+export interface StructDiff {
+  /** 32×32 灰度 RMSE 百分比（AntiDupl 的平方差百分比） */
+  rmse: number
+  /** 全局 SSIM 转成百分比差异：100 × (1 - SSIM) */
+  ssimDiff: number
+}
+
+/**
+ * 两张 32×32 灰度的结构差异：
+ * - rmse：AntiDupl 的平方差指标（sqrt(Σ(a-b)² / (N×255²)) × 100）
+ * - ssimDiff：全局 SSIM（无滑窗，C1=(0.01·255)²、C2=(0.03·255)²）→ 100×(1-SSIM)
+ */
+export function structDiffPercent(a: Uint8Array, b: Uint8Array): StructDiff {
+  if (a.length !== STRUCT_GRAY_LEN || b.length !== STRUCT_GRAY_LEN) return { rmse: 100, ssimDiff: 100 }
+  const n = STRUCT_GRAY_LEN
+  let sumA = 0
+  let sumB = 0
+  let sumAA = 0
+  let sumBB = 0
+  let sumAB = 0
+  let sumSq = 0
+  for (let i = 0; i < n; i++) {
+    const x = a[i]
+    const y = b[i]
+    sumA += x
+    sumB += y
+    sumAA += x * x
+    sumBB += y * y
+    sumAB += x * y
+    const d = x - y
+    sumSq += d * d
+  }
+  const rmse = Math.sqrt(sumSq / (n * 255 * 255)) * 100
+  const mA = sumA / n
+  const mB = sumB / n
+  const vA = Math.max(0, sumAA / n - mA * mA)
+  const vB = Math.max(0, sumBB / n - mB * mB)
+  const cov = sumAB / n - mA * mB
+  const C1 = (0.01 * 255) ** 2
+  const C2 = (0.03 * 255) ** 2
+  const ssim =
+    ((2 * mA * mB + C1) * (2 * cov + C2)) /
+    ((mA * mA + mB * mB + C1) * (vA + vB + C2))
+  const ssimDiff = Math.max(0, 100 * (1 - ssim))
+  return { rmse, ssimDiff }
+}
+
+/** 宽高比是否在允许偏差内（AntiDupl 的 ratio 控制项；偏差比例 0..1） */
+export function aspectClose(w1: number, h1: number, w2: number, h2: number, tol = 0.05): boolean {
+  if (!(w1 > 0 && h1 > 0 && w2 > 0 && h2 > 0)) return false
+  const r1 = w1 / h1
+  const r2 = w2 / h2
+  const mx = Math.max(r1, r2)
+  return mx > 0 && Math.abs(r1 - r2) / mx <= tol
+}

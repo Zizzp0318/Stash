@@ -396,7 +396,7 @@ async function compressOne(row: CompressRow, opts: CompressOptions): Promise<Com
   db.prepare(
     `UPDATE assets
         SET name=?, rel_path=?, ext=?, type=?, size=?, file_mtime=?, content_hash=?,
-            width=?, height=?, phash=NULL, dhash=NULL, chash=NULL, missing=0
+            width=?, height=?, phash=NULL, dhash=NULL, chash=NULL, g32=NULL, missing=0
       WHERE id=?`
   ).run(targetName, newRel, wantExt, newType, st.size, Math.floor(st.mtimeMs), newHash, outMeta.width, outMeta.height, row.id)
 

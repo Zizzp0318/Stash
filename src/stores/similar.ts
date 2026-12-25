@@ -60,6 +60,8 @@ export const useSimilarStore = defineStore('similar', () => {
   const mode = ref<StashSimilarMode>('hash')
   /** CNN 模式下是否用颜色签名否决配色差太大的候选（默认开） */
   const colorVeto = ref(true)
+  /** 结构模式（AntiDupl 风格）的差异百分比阈值（1 / 3 / 6 三档） */
+  const structDiff = ref(3)
   /** AI 检测组件状态（未查到时为 null） */
   const workerStatus = ref<StashSimilarWorkerStatus | null>(null)
   /** 组件安装进度 */
@@ -104,7 +106,8 @@ export const useSimilarStore = defineStore('similar', () => {
     const r = await window.stash.similar.scan({
       folderId: scopeFolderId.value,
       mode: mode.value,
-      colorVeto: colorVeto.value
+      colorVeto: colorVeto.value,
+      structDiff: structDiff.value
     })
     if (!r.ok || !r.data) {
       error.value = r.error ?? '检测失败'
@@ -192,6 +195,16 @@ export const useSimilarStore = defineStore('similar', () => {
     if (v === colorVeto.value || inflight) return
     colorVeto.value = v
     if (mode.value === 'cnn' && scanned.value) {
+      clearResults()
+      await scan(true)
+    }
+  }
+
+  /** 切换结构比对的差异阈值（1% / 3% / 6%）；已检测过则立刻重扫（g32 已缓存，很快） */
+  async function setStructDiff(v: number): Promise<void> {
+    if (v === structDiff.value || inflight) return
+    structDiff.value = v
+    if (mode.value === 'struct' && scanned.value) {
       clearResults()
       await scan(true)
     }
@@ -352,6 +365,7 @@ export const useSimilarStore = defineStore('similar', () => {
     pendingGroups,
     mode,
     colorVeto,
+    structDiff,
     workerStatus,
     workerProgress,
     installing,
@@ -364,6 +378,7 @@ export const useSimilarStore = defineStore('similar', () => {
     closeModal,
     setMode,
     setColorVeto,
+    setStructDiff,
     installWorker,
     refreshWorkerStatus,
     commit,

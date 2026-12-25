@@ -88,7 +88,7 @@ const counts = computed(() => {
 const filters = computed(() => [
   { key: 'all' as Filter, label: '全部', count: counts.value.all },
   { key: 'exact' as Filter, label: '字节相同', count: counts.value.exact },
-  { key: 'near' as Filter, label: similar.mode === 'cnn' ? 'AI 相似' : '近似重复', count: counts.value.near }
+  { key: 'near' as Filter, label: similar.mode === 'cnn' ? 'AI 相似' : similar.mode === 'struct' ? '结构相似' : '近似重复', count: counts.value.near }
 ])
 const stats = computed(() => {
   const all = allGroups.value
@@ -122,6 +122,8 @@ const subText = computed(() => {
   if (done < total && mt) {
     if (similar.mode === 'cnn') {
       parts.push(`阈值 余弦 ≥ ${(mt.thresholds.cosine ?? 0.9).toFixed(2)}${similar.colorVeto ? ' · 颜色否决 开' : ''}`)
+    } else if (similar.mode === 'struct') {
+      parts.push(`阈值 结构差异 ≤ ${(mt.thresholds.structDiff ?? similar.structDiff).toFixed(0)}%`)
     } else {
       parts.push(`阈值 标准（pHash ≤ ${mt.thresholds.p} · dHash ≤ ${mt.thresholds.d}）`)
     }
@@ -214,6 +216,9 @@ const metricChips = computed<Array<{ label: string; value: string }>>(() => {
   if (similar.mode === 'cnn') {
     chips.push({ label: '余弦相似度', value: (g.cos ?? 0).toFixed(3) })
     chips.push({ label: '匹配方式', value: 'CNN 特征' })
+  } else if (similar.mode === 'struct') {
+    chips.push({ label: '结构差异', value: `${(g.structDiff ?? 0).toFixed(2)}%` })
+    chips.push({ label: '匹配方式', value: '灰度 32×32' })
   } else {
     chips.push({ label: 'pHash 距离', value: String(g.pd) })
     chips.push({ label: 'dHash 距离', value: String(g.dd) })
@@ -231,6 +236,9 @@ const metricChips = computed<Array<{ label: string; value: string }>>(() => {
     if (similar.mode === 'cnn') {
       chips.push({ label: '阈值', value: `≥ ${(mt.thresholds.cosine ?? 0.9).toFixed(2)}` })
       if (!similar.colorVeto) chips.push({ label: '颜色否决', value: '关' })
+    } else if (similar.mode === 'struct') {
+      chips.push({ label: '阈值', value: `≤ ${(mt.thresholds.structDiff ?? similar.structDiff).toFixed(0)}%` })
+      chips.push({ label: '校验', value: 'MSE + SSIM' })
     } else {
       chips.push({ label: '阈值', value: `≤ ${mt.thresholds.p} / ≤ ${mt.thresholds.d}` })
     }
@@ -327,7 +335,7 @@ function listSub(g: StashSimilarGroup): string {
     const total = g.members.reduce((s, m) => s + m.size, 0)
     return `字节相同 · ${fmtSize(total)}`
   }
-  return `${similar.mode === 'cnn' ? 'AI ' : '近似 '}${g.sim}% · 可省 ${fmtSize(g.reclaim)}`
+  return `${similar.mode === 'cnn' ? 'AI ' : similar.mode === 'struct' ? '结构 ' : '近似 '}${g.sim}% · 可省 ${fmtSize(g.reclaim)}`
 }
 function pillText(g: StashSimilarGroup): string {
   const r = resultOf(g)
@@ -602,7 +610,7 @@ async function rescan(): Promise<void> {
 }
 
 /** 切换检测方式（用户手动）：换方式会清空当前组与选择并重新检测 */
-async function switchMode(m: 'hash' | 'cnn'): Promise<void> {
+async function switchMode(m: 'hash' | 'cnn' | 'struct'): Promise<void> {
   if (busy.value || similar.installing || similar.mode === m) return
   hideToast()
   activeId.value = null
@@ -620,6 +628,19 @@ async function toggleVeto(): Promise<void> {
   acts.value = {}
   confirmAll.value = false
   await similar.setColorVeto(!similar.colorVeto)
+}
+
+/** 结构模式：循环切换差异阈值 1% → 3% → 6% */
+const STRUCT_THRESHOLDS = [1, 3, 6]
+async function cycleStructDiff(): Promise<void> {
+  if (busy.value || similar.mode !== 'struct') return
+  const i = STRUCT_THRESHOLDS.indexOf(similar.structDiff)
+  const next = STRUCT_THRESHOLDS[(i + 1) % STRUCT_THRESHOLDS.length]
+  hideToast()
+  activeId.value = null
+  acts.value = {}
+  confirmAll.value = false
+  await similar.setStructDiff(next)
 }
 
 /* ==================== 关闭 / 键盘 ==================== */
@@ -694,6 +715,15 @@ onBeforeUnmount(() => {
 
             <div class="sm-head-right">
               <button
+                v-if="similar.mode === 'struct'"
+                type="button"
+                class="sm-veto on sm-structthr"
+                data-sm-struct-threshold
+                :disabled="busy || !!busyId"
+                title="结构差异阈值（点击切换：1% 严格 / 3% 标准 / 6% 宽松）；组内任意两张差异都需 ≤ 阈值"
+                @click="cycleStructDiff"
+              >差异 ≤ {{ similar.structDiff }}%</button>
+              <button
                 v-if="similar.mode === 'cnn'"
                 type="button"
                 class="sm-veto"
@@ -738,6 +768,15 @@ onBeforeUnmount(() => {
                   title="感知指纹：pHash / dHash + 颜色签名，速度快"
                   @click="switchMode('hash')"
                 >指纹检测</button>
+                <button
+                  type="button"
+                  class="sm-modebtn"
+                  :class="{ on: similar.mode === 'struct' }"
+                  data-sm-mode="struct"
+                  :disabled="busy || !!busyId || similar.installing"
+                  title="结构比对（AntiDupl 风格）：32×32 灰度 MSE + SSIM，适合线稿/结构图"
+                  @click="switchMode('struct')"
+                >结构比对</button>
                 <button
                   type="button"
                   class="sm-modebtn"
@@ -846,7 +885,7 @@ onBeforeUnmount(() => {
                     计算图片感知指纹 {{ similar.progress?.done }} / {{ similar.progress?.total }} 张{{ scanPercent >= 100 ? ' · 正在比对分组…' : '' }}
                   </template>
                   <template v-else>
-                    {{ similar.mode === 'cnn' ? '按 imagededup CNN 特征计算余弦相似度' : '按 pHash / dHash 指纹比对' }}
+                    {{ similar.mode === 'cnn' ? '按 imagededup CNN 特征计算余弦相似度' : similar.mode === 'struct' ? '按 32×32 灰度结构比对（MSE + SSIM）' : '按 pHash / dHash 指纹比对' }}
                   </template>
                 </div>
                 <div class="sm-scan-bar" :class="{ det: scanPercent != null }">
@@ -859,7 +898,7 @@ onBeforeUnmount(() => {
                 <div class="sm-cmp-head">
                   <span class="sm-index" data-sm-index>第 {{ activeIndex + 1 }} / {{ visible.length }} 组</span>
                   <span class="sm-kind" :class="activeGroup.kind">
-                    {{ activeGroup.kind === 'exact' ? '字节相同' : (similar.mode === 'cnn' ? 'AI 相似' : '近似重复') }}
+                    {{ activeGroup.kind === 'exact' ? '字节相同' : (similar.mode === 'cnn' ? 'AI 相似' : similar.mode === 'struct' ? '结构相似' : '近似重复') }}
                   </span>
                   <span class="sm-sim">
                     {{ activeGroup.kind === 'exact' ? '内容校验一致' : `相似度 ${activeGroup.sim}%` }}

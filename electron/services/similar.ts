@@ -20,7 +20,17 @@ import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { getLibrary, requireCurrent } from './library'
 import { isThumbHash, resolveInLib } from './paths'
-import { colorDistance, hammingHex, isColorSig, isHash16 } from './fingerprint'
+import {
+  aspectClose,
+  colorDistance,
+  hammingHex,
+  isColorSig,
+  isGray32,
+  isHash16,
+  structDiffPercent,
+  structFastCells,
+  structFastDiffPercent
+} from './fingerprint'
 import { computePerceptual } from './thumbs'
 import {
   SIMILAR_CNN_COS, coarsePass, cosine, countMissingCnn, ensureCnnEmbeddings, loadCnnEmbeddings
@@ -31,6 +41,9 @@ export const SIMILAR_PHASH_MAX = 6
 export const SIMILAR_DHASH_MAX = 8
 /** 颜色签名平均通道绝对差上限（0..255）：换配色/换衣服的候选在这里被否掉 */
 export const SIMILAR_COLOR_MAX = 16
+/** 结构比对默认阈值：32×32 灰度 RMSE / SSIM 差异百分比上限（AntiDupl 风格，线稿建议 1~3） */
+export const SIMILAR_STRUCT_DEFAULT = 3
+const STRUCT_RATIO_TOL = 0.05
 /** 超过这么多张的簇不返回（纯色图/连拍会聚成巨簇） */
 const MAX_GROUP_MEMBERS = 50
 /** pHash 切 8 段（每段 8 bit = 2 位 hex）；阈值 6 < 8 → 鸽巢保证候选不漏 */
@@ -43,7 +56,7 @@ export interface SimilarScanScope {
   folderId?: number | null
 }
 
-export type SimilarMode = 'hash' | 'cnn'
+export type SimilarMode = 'hash' | 'cnn' | 'struct'
 
 export interface SimilarProgress {
   done: number
@@ -81,6 +94,8 @@ export interface SimilarGroup {
   dd: number
   /** CNN 模式：组内最远一对的余弦相似度（0.9~1；exact 恒 1） */
   cos?: number
+  /** 结构模式：组内最差一对的结构差异百分比（RMSE 与 SSIM 差异取大） */
+  structDiff?: number
   /** ≥2 张，按「推荐保留」在前排序：体积大 → 像素多 → 导入早 → id 小 */
   members: SimilarItem[]
   /** 推荐保留的 member id */
@@ -100,7 +115,7 @@ export interface SimilarScanResult {
   tookMs: number
   /** 本次检测方式 */
   mode: SimilarMode
-  thresholds: { p: number; d: number; cosine?: number }
+  thresholds: { p: number; d: number; cosine?: number; structDiff?: number }
 }
 
 type Conn = ReturnType<typeof requireCurrent>
@@ -117,6 +132,7 @@ interface RawRow {
   phash: string | null
   dhash: string | null
   chash: string | null
+  g32: Buffer | Uint8Array | null
   imported_at: number
   folder: string | null
 }
@@ -182,7 +198,7 @@ async function computeMissingFingerprints(
     .prepare(
       `${sc.withSql}SELECT a.id, a.rel_path, a.ext FROM assets a
        WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
-         AND (a.phash IS NULL OR a.dhash IS NULL OR (a.phash <> '' AND a.chash IS NULL))${sc.whereSql}
+         AND (a.phash IS NULL OR a.dhash IS NULL OR (a.phash <> '' AND (a.chash IS NULL OR a.g32 IS NULL)))${sc.whereSql}
        ORDER BY a.id`
     )
     .all(...sc.params) as unknown as MissRow[]
@@ -198,9 +214,9 @@ async function computeMissingFingerprints(
   }
 
   const stale = (): boolean => getLibrary()?.path !== libPath
-  const updateOk = db.prepare('UPDATE assets SET phash=?, dhash=?, chash=? WHERE id=?')
+  const updateOk = db.prepare('UPDATE assets SET phash=?, dhash=?, chash=?, g32=? WHERE id=?')
   const updateFail = db.prepare(
-    "UPDATE assets SET phash='', dhash='', chash='' WHERE id=? AND (phash IS NULL OR dhash IS NULL OR chash IS NULL)"
+    "UPDATE assets SET phash='', dhash='', chash='', g32=NULL WHERE id=? AND (phash IS NULL OR dhash IS NULL OR chash IS NULL OR g32 IS NULL)"
   )
   let next = 0
   let done = 0
@@ -210,7 +226,7 @@ async function computeMissingFingerprints(
       if (i >= total) return
       if (stale()) return
       const row = missing[i]
-      let fp: { phash: string; dhash: string; chash: string } | null = null
+      let fp: { phash: string; dhash: string; chash: string; g32: Buffer } | null = null
       try {
         fp = await computePerceptual(resolveInLib(libPath, row.rel_path), row.ext)
       } catch {
@@ -218,7 +234,7 @@ async function computeMissingFingerprints(
       }
       if (stale()) return
       try {
-        if (fp) updateOk.run(fp.phash, fp.dhash, fp.chash, row.id)
+        if (fp) updateOk.run(fp.phash, fp.dhash, fp.chash, fp.g32, row.id)
         else updateFail.run(row.id)
       } catch {
         /* 库被关 / 行被并发删除：跳过该项，别让整轮检测炸掉 */
@@ -237,6 +253,8 @@ export interface SimilarDetectOptions {
   mode?: SimilarMode
   /** CNN 模式下是否用颜色签名否决「配色差太大」的候选（默认开） */
   colorVeto?: boolean
+  /** 结构模式的差异百分比阈值（默认 3） */
+  structDiff?: number
   onProgress?: (p: SimilarProgress) => void
 }
 
@@ -249,7 +267,7 @@ export async function detectAndScan(
   options?: SimilarDetectOptions | ((p: SimilarProgress) => void)
 ): Promise<SimilarScanResult> {
   const opts: SimilarDetectOptions = typeof options === 'function' ? { onProgress: options } : options ?? {}
-  const mode = opts.mode === 'cnn' ? 'cnn' : 'hash'
+  const mode: SimilarMode = opts.mode === 'cnn' ? 'cnn' : opts.mode === 'struct' ? 'struct' : 'hash'
   const onProgress = opts.onProgress
   const conn = requireCurrent()
   const folderId = normFolderId(scope.folderId)
@@ -259,7 +277,7 @@ export async function detectAndScan(
       onProgress?.({ done: p.done, total: p.total, phase: 'cnn' })
     })
   }
-  const result = scan({ folderId }, { mode, colorVeto: opts.colorVeto })
+  const result = scan({ folderId }, { mode, colorVeto: opts.colorVeto, structDiff: opts.structDiff })
   if (onProgress) onProgress({ done: 0, total: 0, phase: 'done' })
   return result
 }
@@ -270,10 +288,11 @@ export async function detectAndScan(
  */
 export function scan(
   scope: SimilarScanScope = {},
-  opts: { mode?: SimilarMode; colorVeto?: boolean } = {}
+  opts: { mode?: SimilarMode; colorVeto?: boolean; structDiff?: number } = {}
 ): SimilarScanResult {
-  const mode: SimilarMode = opts.mode === 'cnn' ? 'cnn' : 'hash'
+  const mode: SimilarMode = opts.mode === 'cnn' ? 'cnn' : opts.mode === 'struct' ? 'struct' : 'hash'
   const colorVeto = opts.colorVeto !== false
+  const structThr = Math.min(20, Math.max(0.2, Number.isFinite(opts.structDiff) ? Number(opts.structDiff) : SIMILAR_STRUCT_DEFAULT))
   const t0 = Date.now()
   const { db, path: libPath } = requireCurrent()
   const folderId = normFolderId(scope.folderId)
@@ -282,7 +301,7 @@ export function scan(
   const rawRows = db
     .prepare(
       `${sc.withSql}SELECT a.id, a.name, a.rel_path, a.size, a.width, a.height, a.ext, a.content_hash,
-              a.phash, a.dhash, a.chash, a.imported_at, f.path AS folder
+              a.phash, a.dhash, a.chash, a.g32, a.imported_at, f.path AS folder
        FROM assets a LEFT JOIN folders f ON f.id = a.folder_id
        WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
          AND a.phash IS NOT NULL AND a.dhash IS NOT NULL
@@ -294,7 +313,8 @@ export function scan(
   // 指纹不合法（脏值 / 手改 DB / 缺颜色签名的旧行）按「待检测」计，不参与比对也不拼进任何 SQL
   const rows: RawRow[] = []
   for (const r of rawRows) {
-    if (isHash16(r.phash) && isHash16(r.dhash) && isColorSig(r.chash)) rows.push(r)
+    const gOk = mode !== 'struct' || isGray32(r.g32)
+    if (isHash16(r.phash) && isHash16(r.dhash) && isColorSig(r.chash) && gOk) rows.push(r)
   }
   const invalidCount = rawRows.length - rows.length
 
@@ -302,7 +322,7 @@ export function scan(
     .prepare(
       `${sc.withSql}SELECT count(*) AS c FROM assets a
        WHERE a.type='image' AND a.missing=0 AND a.deleted_at IS NULL
-         AND (a.phash IS NULL OR a.dhash IS NULL OR (a.phash <> '' AND a.chash IS NULL))${sc.whereSql}`
+         AND (a.phash IS NULL OR a.dhash IS NULL OR (a.phash <> '' AND (a.chash IS NULL OR a.g32 IS NULL)))${sc.whereSql}`
     )
     .get(...sc.params) as { c: number }
   const cnnMissing = mode === 'cnn' ? countMissingCnn(db, folderId) : 0
@@ -324,6 +344,9 @@ export function scan(
   }))
 
   const colorOf = rows.map((r) => r.chash as string)
+  const grayOf: Array<Uint8Array | null> = rows.map((r) => (isGray32(r.g32) ? r.g32 : null))
+  const fastOf: Array<Uint8Array | null> | null =
+    mode === 'struct' ? grayOf.map((g) => (g ? structFastCells(g) : null)) : null
 
   /* ---------------- ① 字节相同：content_hash 撞桶 + 全文件 SHA-256 复核 ---------------- */
   const byContent = new Map<string, number[]>()
@@ -407,6 +430,25 @@ export function scan(
       }
       return out
     }
+  } else if (mode === 'struct') {
+    const allIdx = comps.map((_, i) => i)
+    matchPair = (i: number, j: number): boolean => {
+      if (i === j) return true
+      const ga = grayOf[i]
+      const gb = grayOf[j]
+      const fa = fastOf?.[i]
+      const fb = fastOf?.[j]
+      if (!ga || !gb || !fa || !fb) return false
+      const ra = rows[i]
+      const rb = rows[j]
+      if (ra.width && ra.height && rb.width && rb.height) {
+        if (!aspectClose(ra.width, ra.height, rb.width, rb.height, STRUCT_RATIO_TOL)) return false
+      }
+      if (structFastDiffPercent(fa, fb) > structThr) return false
+      const d = structDiffPercent(ga, gb)
+      return d.rmse <= structThr && d.ssimDiff <= structThr
+    }
+    candOf = (): number[] => allIdx
   } else {
     const k = comps.length
     const repVec = rep.map((slot) => vecOfSlot(slot))
@@ -458,7 +500,15 @@ export function scan(
     for (const cj of uniq) {
       if (assigned[cj]) continue
       if (slots.length + comps[cj].length > MAX_GROUP_MEMBERS) continue
-      if (!matchPair(seed, rep[cj])) continue
+      // 全连接校验：组内任意两张都要满足条件（避免锚点连上后组内互相只有 0.78 的情况）
+      let allOk = true
+      for (const ci0 of included) {
+        if (!matchPair(rep[ci0], rep[cj])) {
+          allOk = false
+          break
+        }
+      }
+      if (!allOk) continue
       slots.push(...comps[cj])
       included.push(cj)
     }
@@ -485,6 +535,7 @@ export function scan(
     let pd = 0
     let dd = 0
     let cos: number | undefined
+    let structDiff: number | undefined
     let sim = 100
     if (!exact) {
       if (mode === 'cnn') {
@@ -501,6 +552,21 @@ export function scan(
         }
         cos = minCos
         sim = Math.max(0, Math.min(99, Math.round(minCos * 100)))
+      } else if (mode === 'struct') {
+        let worst = 0
+        for (let a = 0; a < sorted.length; a++) {
+          const ga = grayOf[sorted[a]]
+          if (!ga) continue
+          for (let b = a + 1; b < sorted.length; b++) {
+            const gb = grayOf[sorted[b]]
+            if (!gb) continue
+            const d = structDiffPercent(ga, gb)
+            const diff = Math.max(d.rmse, d.ssimDiff)
+            if (diff > worst) worst = diff
+          }
+        }
+        structDiff = worst
+        sim = Math.max(0, Math.min(99, Math.round(100 - worst)))
       } else {
         // 组内最远一对决定「相似度」，不再拿平均值把差距藏起来
         for (let a = 0; a < sorted.length; a++) {
@@ -526,6 +592,7 @@ export function scan(
       pd,
       dd,
       ...(cos !== undefined ? { cos } : {}),
+      ...(structDiff !== undefined ? { structDiff } : {}),
       members,
       recommended: members[0].id,
       reclaim
@@ -553,7 +620,8 @@ export function scan(
     thresholds: {
       p: SIMILAR_PHASH_MAX,
       d: SIMILAR_DHASH_MAX,
-      ...(mode === 'cnn' ? { cosine: SIMILAR_CNN_COS } : {})
+      ...(mode === 'cnn' ? { cosine: SIMILAR_CNN_COS } : {}),
+      ...(mode === 'struct' ? { structDiff: structThr } : {})
     }
   }
 }

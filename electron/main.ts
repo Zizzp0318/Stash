@@ -951,16 +951,18 @@ function bootstrap(): void {
     // 重复 / 相似图片检测：按当前范围（folderId=null 全库；数字=该文件夹整棵子树）
     // mode='hash' 走感知指纹；mode='cnn' 额外补算 imagededup CNN 特征（组件按需下载）
     // 进度经 similar:progress 推给发起窗口；结果只在渲染层会话内保存
-    ipcMain.handle('similar:scan', (e, { folderId, mode, colorVeto } = {}) =>
+    ipcMain.handle('similar:scan', (e, { folderId, mode, colorVeto, structDiff } = {}) =>
       wrap(() => {
         const fid = typeof folderId === 'number' && Number.isInteger(folderId) ? folderId : null
-        const m = mode === 'cnn' ? 'cnn' : 'hash'
+        const m = mode === 'cnn' ? 'cnn' : mode === 'struct' ? 'struct' : 'hash'
         const veto = colorVeto !== false
+        const sd = typeof structDiff === 'number' && Number.isFinite(structDiff) ? structDiff : undefined
         return similarSvc.detectAndScan(
           { folderId: fid },
           {
             mode: m,
             colorVeto: veto,
+            structDiff: sd,
             onProgress: (p) => {
               if (!e.sender.isDestroyed()) e.sender.send('similar:progress', p)
             }
@@ -1400,6 +1402,13 @@ function bootstrap(): void {
     if (process.argv.includes('--smoke-similar-cnn')) {
       win.webContents.once('did-finish-load', () => {
         void import('./services/smoke-similar-cnn').then((m) => m.runSmokeSimilarCnn(win))
+      })
+    }
+
+    // 结构比对模式冒烟（AntiDupl 风格）：32×32 灰度 MSE + SSIM / 阈值档位 / 弹窗切换
+    if (process.argv.includes('--smoke-similar-struct')) {
+      win.webContents.once('did-finish-load', () => {
+        void import('./services/smoke-similar-struct').then((m) => m.runSmokeSimilarStruct(win))
       })
     }
 

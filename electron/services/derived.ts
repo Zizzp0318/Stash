@@ -78,6 +78,8 @@ export const DERIVED_FIELDS: DerivedField[] = [
   // 4×4 色块平均 RGB 颜色签名（96 位 hex）：灰度指纹对「同构图不同配色」无区分力，
   // 匹配时用来否掉换衣服/换色的候选；同样由独立检测任务写入。
   { col: 'chash', producer: 'similar', types: ['image'], pending: null, sink: false, addColumn: 'TEXT' },
+  // 32×32 灰度原图（1024 字节 BLOB）：结构比对（AntiDupl 风格 MSE/SSIM）用；同样由独立检测任务写入。
+  { col: 'g32', producer: 'similar', types: ['image'], pending: null, sink: false, addColumn: 'BLOB' },
   {
     col: 'duration_ms',
     producer: 'thumb',
