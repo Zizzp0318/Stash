@@ -277,7 +277,7 @@ export async function detectAndScan(
       onProgress?.({ done: p.done, total: p.total, phase: 'cnn' })
     })
   }
-  const result = scan({ folderId }, { mode, colorVeto: opts.colorVeto, structDiff: opts.structDiff })
+  const result = await scan({ folderId }, { mode, colorVeto: opts.colorVeto, structDiff: opts.structDiff })
   if (onProgress) onProgress({ done: 0, total: 0, phase: 'done' })
   return result
 }
@@ -285,16 +285,26 @@ export async function detectAndScan(
 /**
  * 只读分组（不发 IPC，供 `detectAndScan` 与冒烟/诊断直接调用）。
  * `scope.folderId` = 文件夹 id 时只比对这棵子树里的图片；省略 = 全库。
+ *
+ * ⚠️ **异步**：聚类循环按 16ms 预算分批 `setImmediate` 让位（大库 1 万张时同步跑会把主进程
+ * 事件循环占满数秒，期间所有 IPC 排队、界面卡死），每次让位后复核库身份，切库/关库抛
+ * `ERR_LIBRARY_CHANGED` 由上层丢弃结果。调用方一律 `await`。
  */
-export function scan(
+export async function scan(
   scope: SimilarScanScope = {},
   opts: { mode?: SimilarMode; colorVeto?: boolean; structDiff?: number } = {}
-): SimilarScanResult {
+): Promise<SimilarScanResult> {
   const mode: SimilarMode = opts.mode === 'cnn' ? 'cnn' : opts.mode === 'struct' ? 'struct' : 'hash'
   const colorVeto = opts.colorVeto !== false
   const structThr = Math.min(20, Math.max(0.2, Number.isFinite(opts.structDiff) ? Number(opts.structDiff) : SIMILAR_STRUCT_DEFAULT))
   const t0 = Date.now()
   const { db, path: libPath } = requireCurrent()
+  // 让位后复核库身份（与 computeMissingFingerprints 同一写法）
+  const stale = (): boolean => getLibrary()?.path !== libPath
+  /** 每让位一次的 CPU 预算（ms）：到点就 await setImmediate，让主进程处理其它 IPC 后再续 */
+  const YIELD_BUDGET_MS = 12
+  const yieldToLoop = (): Promise<void> => new Promise((r) => setImmediate(r))
+  let lastYieldAt = Date.now()
   const folderId = normFolderId(scope.folderId)
   const sc = scopeFilter(folderId)
 
@@ -345,8 +355,20 @@ export function scan(
 
   const colorOf = rows.map((r) => r.chash as string)
   const grayOf: Array<Uint8Array | null> = rows.map((r) => (isGray32(r.g32) ? r.g32 : null))
-  const fastOf: Array<Uint8Array | null> | null =
-    mode === 'struct' ? grayOf.map((g) => (g ? structFastCells(g) : null)) : null
+  // 4×4 分块均值要扫 1024 字节 × 1 万行：分级算，每 12ms 让位一次（1 万行全量约百毫秒级）
+  let fastOf: Array<Uint8Array | null> | null = null
+  if (mode === 'struct') {
+    fastOf = new Array(grayOf.length)
+    for (let i = 0; i < grayOf.length; i++) {
+      if ((i & 255) === 255 && Date.now() - lastYieldAt >= YIELD_BUDGET_MS) {
+        await yieldToLoop()
+        if (stale()) throw new Error('ERR_LIBRARY_CHANGED')
+        lastYieldAt = Date.now()
+      }
+      const g = grayOf[i]
+      fastOf[i] = g ? structFastCells(g) : null
+    }
+  }
 
   /* ---------------- ① 字节相同：content_hash 撞桶 + 全文件 SHA-256 复核 ---------------- */
   const byContent = new Map<string, number[]>()
@@ -402,6 +424,11 @@ export function scan(
   }
   let matchPair: (i: number, j: number) => boolean
   let candOf: (ci: number) => number[]
+  /**
+   * struct 模式的候选集就是全库所有组件：天然唯一、已升序（comps 下标），
+   * 直接遍历即可 —— 不再像 hash 模式那样走「Set 去重 + filter + sort」。
+   */
+  const fullCandidates: number[] | null = mode === 'struct' ? comps.map((_, i) => i) : null
 
   if (mode === 'hash') {
     const bands: Array<Map<string, number[]>> = []
@@ -431,7 +458,6 @@ export function scan(
       return out
     }
   } else if (mode === 'struct') {
-    const allIdx = comps.map((_, i) => i)
     matchPair = (i: number, j: number): boolean => {
       if (i === j) return true
       const ga = grayOf[i]
@@ -448,7 +474,7 @@ export function scan(
       const d = structDiffPercent(ga, gb)
       return d.rmse <= structThr && d.ssimDiff <= structThr
     }
-    candOf = (): number[] => allIdx
+    candOf = (): number[] => fullCandidates ?? []
   } else {
     const k = comps.length
     const repVec = rep.map((slot) => vecOfSlot(slot))
@@ -479,6 +505,10 @@ export function scan(
   }
 
   const assigned = new Uint8Array(comps.length)
+  // hash / cnn 的候选去重标记：按锚点递增 stamp 复用，替代每个锚点 new Set() 的分配
+  const candMark = new Int32Array(comps.length)
+  let candStamp = 0
+  const candScratch: number[] = []
   let oversized = 0
   interface Cluster {
     slots: number[]
@@ -486,19 +516,48 @@ export function scan(
     exact: boolean
   }
   const clusters: Cluster[] = []
+  let candSteps = 0
   for (let ci = 0; ci < comps.length; ci++) {
+    // 让位（每 4 个锚点检查一次 + 候选循环内每 8 个候选检查一次）：12ms 预算到了就放主进程处理其它 IPC
+    if ((ci & 3) === 0 && Date.now() - lastYieldAt >= YIELD_BUDGET_MS) {
+      await yieldToLoop()
+      if (stale()) throw new Error('ERR_LIBRARY_CHANGED')
+      lastYieldAt = Date.now()
+    }
     if (assigned[ci]) continue
     if (comps[ci].length > MAX_GROUP_MEMBERS) {
       assigned[ci] = 1
       oversized++
       continue
     }
-    const seed = rep[ci]
     const slots = comps[ci].slice()
     const included = [ci]
-    const uniq = [...new Set(candOf(ci))].filter((cj) => cj !== ci && !assigned[cj]).sort((a, b) => a - b)
-    for (const cj of uniq) {
-      if (assigned[cj]) continue
+    let candidates: number[]
+    if (fullCandidates) {
+      // struct：全库组件即候选，天然唯一升序，直接遍历（零分配）
+      candidates = fullCandidates
+    } else {
+      candStamp++
+      candScratch.length = 0
+      for (const cj of candOf(ci)) {
+        if (candMark[cj] === candStamp) continue
+        candMark[cj] = candStamp
+        if (cj === ci || assigned[cj]) continue
+        candScratch.push(cj)
+      }
+      candScratch.sort((a, b) => a - b)
+      candidates = candScratch
+    }
+    for (const cj of candidates) {
+      if (cj === ci || assigned[cj]) continue
+      if (++candSteps >= 8) {
+        candSteps = 0
+        if (Date.now() - lastYieldAt >= YIELD_BUDGET_MS) {
+          await yieldToLoop()
+          if (stale()) throw new Error('ERR_LIBRARY_CHANGED')
+          lastYieldAt = Date.now()
+        }
+      }
       if (slots.length + comps[cj].length > MAX_GROUP_MEMBERS) continue
       // 全连接校验：组内任意两张都要满足条件（避免锚点连上后组内互相只有 0.78 的情况）
       let allOk = true
@@ -519,7 +578,14 @@ export function scan(
 
   /* ---------------- 汇总成分组 ---------------- */
   const groups: SimilarGroup[] = []
-  for (const { slots, exact } of clusters) {
+  for (let gi = 0; gi < clusters.length; gi++) {
+    // 组内两两算「最差差异」（struct/cnn/hash）同样可能是 O(组员²)；大库有上千组时也要让位
+    if ((gi & 7) === 0 && Date.now() - lastYieldAt >= YIELD_BUDGET_MS) {
+      await yieldToLoop()
+      if (stale()) throw new Error('ERR_LIBRARY_CHANGED')
+      lastYieldAt = Date.now()
+    }
+    const { slots, exact } = clusters[gi]
     // 推荐保留排最前：体积大 → 像素多 → 导入早 → id 小
     const sorted = slots.slice().sort((a, b) => {
       const ia = items[a]

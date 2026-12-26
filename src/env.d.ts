@@ -817,6 +817,8 @@ export interface StashVsDebug {
   coverMiss: number
   /** 当前视图 */
   view: 'masonry' | 'list'
+  /** 选中素材 id（数据态：已提交选中 ∪ 当前框选实时命中 bandHits；不读 DOM 的 `.selected` 节点） */
+  selIds: number[]
 }
 
 /** M2 帧率采样的缓冲区（页面内 rAF 写入，主进程读取后算 p95 / mean / max） */

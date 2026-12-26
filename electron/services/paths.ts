@@ -5,11 +5,62 @@
  * service 里**各写一份**（`toRel` 甚至两侧逐字节相同）。"两个入口各写一份"正是本项目
  * 历史上反复出现的「改一处漏一处 → 两个入口行为不一致」类 bug 的温床。
  *
- * ⚠️ 本文件**只依赖 `node:path`，不得 import 任何其它 service** —— 否则
+ * ⚠️ 本文件**只依赖 `node:path` / `node:fs`，不得 import 任何其它 service** —— 否则
  * `library.ts ↔ watcher.ts` 那类 import 成环会立刻复发（见 MEMORY.md I3 的教训）。
  */
 
+import { lstatSync } from 'fs'
 import { isAbsolute, join, relative } from 'path'
+
+/**
+ * 规范化后的相对路径，**首段是否以 `.` 开头**（`.stash` / `.thumbs` / `.trash` / 任意点目录）。
+ *
+ * 为什么需要它（审计 F-03）：`rel_path` / `folders.path` 来自可被拷贝/构造的库内 SQLite，
+ * 手工写出的 `x/../.stash` 经 `join` 归一化后会落回库根 `.stash`，但 `path.relative`
+ * 看它仍在库内、`startsWith('.')` 看原文也不成立 —— 于是「隐藏目录保护」形同虚设。
+ * 判据必须按**归一化后的路径段**来算，不看原始字符串前缀。
+ */
+export function hasHiddenTopSegment(p: string): boolean {
+  const stack: string[] = []
+  for (const seg of String(p ?? '').split(/[\\/]+/)) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      stack.pop()
+      continue
+    }
+    stack.push(seg)
+  }
+  return (stack[0] ?? '').startsWith('.')
+}
+
+export interface ResolveLibOptions {
+  /**
+   * 是否放行回收站路径 `<库>/.trash/<单段文件名>`。
+   * 只有回收站自身的操作（移入后的还原 / 彻底删除 / 删文件夹时清回收站）才显式打开；
+   * 其余调用点一律不认 `.` 开头的首段。
+   */
+  allowTrash?: boolean
+}
+
+/**
+ * 库内容器段禁跟符号链接 / junction：库内放一个指向库外的链接（或压缩包解出的 symlink），
+ * 后续写/删会跟随到库外。只检查 libPath 以下的**已存在**组件（不存在的直接停，
+ * 由创建方按普通路径处理）。任何 lstat 错误都不在这里拦（交由真正的读写操作报错）。
+ */
+function assertNoLinkInLib(libPath: string, rel: string): void {
+  let cur = libPath
+  for (const seg of rel.split(/[\\/]+/)) {
+    if (!seg || seg === '.') continue
+    cur = join(cur, seg)
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(cur)
+    } catch {
+      return
+    }
+    if (st.isSymbolicLink()) throw new Error('ERR_OUTSIDE_LIBRARY')
+  }
+}
 
 /**
  * 库内相对路径 → 绝对路径，并做**越界校验**（全仓唯一入口）。
@@ -19,14 +70,28 @@ import { isAbsolute, join, relative } from 'path'
  * `join` 归一化后**逃出库根** —— 一个被构造过的库可以让「用默认应用打开」启动任意 exe、
  * 让文本保存写穿到库外任意文件、让 `stash://media` 把库外文件读出来。
  *
+ * 除了逃出库根，还必须挡住两种**库内**写穿（审计 F-03）：
+ * - **库内别名**：`x/../.stash` 归一化后就是库根下的 `.stash`（索引文件本身），
+ *   `x/../.thumbs` 同理 —— 首段以 `.` 开头一律拒绝（用户素材本来就不允许以 `.` 开头，
+ *   `importer.isJunkName` 已确立这条不变量）；回收站 `.trash/<单段>` 仅 `allowTrash` 放行；
+ * - **符号链接 / junction**：库内链接指向库外时，按字符看的路径完全「在库内」，
+ *   但真正的读写发生在库外 —— 逐段 `lstat` 拒绝。
+ *
  * 判据一律走 `path.relative`（与 `isSameOrUnder` / 铁律 A4 同源）：库路径可能带正斜杠 /
  * 尾分隔符 / Windows 大小写差异，手工前缀算术必漏。越界抛 `ERR_OUTSIDE_LIBRARY`。
  */
-export function resolveInLib(libPath: string, relPath: string): string {
+export function resolveInLib(libPath: string, relPath: string, opts?: ResolveLibOptions): string {
   if (typeof relPath !== 'string' || !relPath || relPath.includes('\0')) throw new Error('ERR_OUTSIDE_LIBRARY')
   const abs = join(libPath, ...relPath.split(/[\\/]+/).filter(Boolean))
   const rel = relative(libPath, abs)
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('ERR_OUTSIDE_LIBRARY')
+  const segs = rel.split(/[\\/]+/).filter(Boolean)
+  const first = segs[0] ?? ''
+  if (first.startsWith('.')) {
+    const isTrashRow = !!opts?.allowTrash && first.toLowerCase() === '.trash' && segs.length === 2 && !segs[1].startsWith('.')
+    if (!isTrashRow) throw new Error('ERR_OUTSIDE_LIBRARY')
+  }
+  assertNoLinkInLib(libPath, rel)
   return abs
 }
 

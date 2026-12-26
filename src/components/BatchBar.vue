@@ -227,7 +227,10 @@ const starOn = (n: number): boolean => n <= (hoverStar.value || assets.selectedR
 </script>
 
 <template>
-  <Transition name="raise">
+  <!-- :duration 显式兜底 160ms（= CSS 过渡时长）：窗口被遮挡/后台时 Chromium 可能不推进
+       过渡、transitionend 永远不触发 → 离开的元素会滞留在 DOM 里（批量条不消失）。
+       显式时长让 Vue 用定时器收尾，不依赖页面是否在绘制。 -->
+  <Transition name="raise" :duration="160">
     <div v-if="assets.selectedCount > 0" ref="barEl" class="batchbar">
       <span class="bb-count">已选 <b>{{ assets.selectedCount }}</b> 项</span>
       <span class="bb-div"></span>

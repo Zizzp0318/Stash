@@ -1124,6 +1124,8 @@ export async function serveMedia(req: Request, idRaw: string): Promise<Response>
       'accept-ranges': 'bytes',
       // 拿用户文件原样送出去：禁止浏览器按内容嗅探 MIME（svg 等载体尤其需要）
       'x-content-type-options': 'nosniff',
+      // 仅本应用渲染层可读取；跨源图片（对比模式的差异热力图 Canvas）需要它才能 getImageData
+      'access-control-allow-origin': '*',
       // svg 原图可能带脚本/外链：作为独立文档打开时也钉死为纯静态
       ...(mime === 'image/svg+xml'
         ? { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" }

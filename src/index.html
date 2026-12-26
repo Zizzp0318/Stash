@@ -4,188 +4,31 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!--
-      内容安全策略（CSP）—— 当前渲染层的网络面：零远程内容。
+      内容安全策略（CSP）—— 生产（build）口径：**零远程内容、零内联脚本**。
 
-      这条策略的实际作用**不是**「允许什么」，而是「禁止一切远程脚本 / 样式 / 帧 / 外连」：
-      default-src 'self' 把没单独列出的所有资源类型钉死在本地来源，
-      object-src / base-uri / form-action / frame-src 全部 'none'，堵掉插件、
-      <base> 劫持、表单外发与 iframe 嵌入这几条经典的注入变现路径。
+      - script-src 'self'：唯一允许的是构建产物（./assets/*.js）与 public 下的本地脚本
+        （boot-prelude.js / boot-metrics.js）。**没有 'unsafe-inline'** —— 内联脚本 / 事件属性
+        / javascript: URL 全部拒绝（内联脚本已挪到 public 外部文件）。
+      - connect-src 'self'：禁止外连（无远程接口 / 埋点 / WebSocket）。开发期的 Vite HMR 由
+        electron.vite.config.ts 的 dev CSP 插件在 `serve` 模式单独放宽（打包产物只有这一份严格策略）。
+      - style-src 保留 'unsafe-inline'：Vue 运行时与 :style 绑定通过 CSSOM 写样式；保留它以
+        兼容动态样式注入（去掉脚本内联后，注入面已大幅收窄）。
+      - img-src / media-src 的 stash: 是本应用自定义协议（缩略图与原始媒体，见 main.ts 的
+        protocol.registerSchemesAsPrivileged）；data: / blob: 用于占位图、canvas 导出与音频封面。
+      - object-src / base-uri / form-action / frame-src 全 'none'：堵插件、<base> 劫持、表单外发、
+        iframe 嵌入。
 
-      ⚠️ 为什么这里是 'unsafe-inline'（而不是更严的 nonce / hash）：
-        1. `index.html` 里有两段**内联 <script>** —— 上面那段首帧主题（读 `stash.themeHint`
-           决定 data-theme，必须跑在 CSS 之前，写不成外部文件）和 body 末尾那段「骨架已上屏」的
-           `page-title-updated` 通知（主进程靠它决定 show 窗口的时机）；
-        2. `<head>` 里还有一整块**内联 <style>** —— 首屏骨架（logo + 进度条）。它存在的意义
-           就是「main.css 还没加载时屏幕上已经有东西」，改成外链就回到白屏了；
-        3. Vue 3 运行时（含 SFC 的 scoped style、开发期 HMR）通过 document.createElement('style')
-           注入样式，同样属于 inline style，没有 nonce 可用。
-      也就是说：这几条 'unsafe-inline' 是**首帧体验**的硬约束，不是偷懒。真正的收益来自
-      下面那些 'none' 与 default-src ——「不许远程」这一条已经成立。
-      下一步（把 unsafe-inline 也去掉）需要先把首帧主题脚本挪进 preload、把骨架样式
-      改成构建期抽出的独立 css 文件，属于独立议题，不在本次加固范围内。
-
-      ⚠️ 维护约定：**以后要新增任何外链资源（CDN 字体 / 远程接口 / 埋点 / iframe），
-      必须同步改这一行 CSP**，否则会被浏览器直接拒掉（现象是控制台一片 "Refused to ..."）。
-      改之前先问一句「这个远程来源真的是必须的吗」。
-
-      img-src / media-src 里的 `stash:` 是本应用的自定义协议（缩略图与原始媒体，见
-      electron/main.ts 的 protocol.registerSchemesAsPrivileged，那里已声明 bypassCSP，
-      这里再写一遍是显式表达意图，不依赖那个特权的隐式放行）。
-      data: / blob: 用于内联占位图、canvas 导出与音频封面。
-      connect-src 里的 ws: 与 http://localhost:* 只为开发期 Vite HMR 的 websocket 往返保留
-      （生产构建不会连它）。
+      ⚠️ 维护约定：以后要新增外链资源 / 远程接口 / 内联脚本，必须先改这一行 CSP（否则会被直接拒掉）；
+      内联脚本不能直接加回来，改成 public/ 下的本地文件或走构建产物。
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: stash:; media-src 'self' blob: stash:; font-src 'self' data:; connect-src 'self' ws: http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: stash:; media-src 'self' blob: stash:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
     />
     <title>Stash · 素材库</title>
-    <script>
-      // 首帧主题：**主进程下发的 `?theme=` 优先**，其次才是本地提示。
-      //
-      // 为什么要下发：`localStorage['stash.themeHint']` 只是「上一次渲染层记住的值」，
-      // 而真相是主进程的 config.json。两者分叉（换机器、清过数据、dev 与打包是两个 origin、
-      // 系统深色但用户选了浅色）时，骨架会用错的配色 —— 典型表现就是窗口底色是浅米、
-      // 骨架却是一整块深黑，用户描述成「弹了个黑框」。
-      try {
-        var fromMain = null
-        try {
-          fromMain = new URLSearchParams(location.search).get('theme')
-        } catch (e) {
-          /* 老 Chromium / 异常环境：忽略 */
-        }
-        var hint = localStorage.getItem('stash.themeHint')
-        var light =
-          fromMain === 'light'
-            ? true
-            : fromMain === 'dark'
-              ? false
-              : hint === 'light' || (hint !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches)
-        if (light) document.documentElement.setAttribute('data-theme', 'light')
-        try {
-          console.log('[splash] theme-src=' + (fromMain || 'hint') + ' theme=' + (light ? 'light' : 'dark'))
-        } catch (e2) {
-          /* ignore */
-        }
-      } catch (e) {
-        /* 隐私模式 / localStorage 被禁：按深色走，和 :root 的默认一致 */
-      }
-    </script>
-    <style>
-      /*
-       * 首屏兜底（放在 #app 里，Vue mount 时整体替换，不需要手动清理）。
-       *
-       * 为什么必须有：窗口 `ready-to-show` 一到就 show，而 Vue 挂载 + 首次 IPC 往返
-       * 在冷启动（Windows 刚开机、exe 还在被 Defender 扫）要几百毫秒到一秒。
-       * 这段时间 body 是浏览器默认白底 —— 用户看到的就是「打开软件白屏」。
-       */
-      html,
-      body {
-        margin: 0;
-        height: 100%;
-        background: #0d0d0e;
-      }
-      /* 这个阶段 main.css 还没加载，`html,body,#app{height:100%}` 那条还不存在 —— 不补的话骨架会贴在顶部 */
-      #app {
-        height: 100%;
-      }
-      html[data-theme="light"],
-      html[data-theme="light"] body {
-        background: #e8e4dc;
-      }
-      body {
-        color: #e6e9ef;
-        font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-        -webkit-font-smoothing: antialiased;
-      }
-      html[data-theme="light"] body {
-        color: #2b2b2b;
-      }
-      .boot-splash {
-        height: 100%;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 18px;
-        /* 无边框窗口：骨架期也要能拖动 */
-        -webkit-app-region: drag;
-      }
-      .boot-splash .mark {
-        position: relative;
-        width: 44px;
-        height: 44px;
-        border-radius: 12px;
-        background: linear-gradient(145deg, #2a2d33, #1a1c21);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-      }
-      .boot-splash .mark::after {
-        content: "";
-        position: absolute;
-        inset: 13px;
-        border-radius: 5px;
-        border: 1.5px solid rgba(255, 255, 255, 0.55);
-        border-right-color: transparent;
-        border-bottom-color: transparent;
-        animation: splash-spin 1.1s linear infinite;
-      }
-      .boot-splash .title {
-        font-size: 13px;
-        letter-spacing: 0.4px;
-        opacity: 0.72;
-      }
-      .boot-splash .bar {
-        width: 168px;
-        height: 2px;
-        border-radius: 2px;
-        background: rgba(255, 255, 255, 0.1);
-        overflow: hidden;
-      }
-      .boot-splash .bar i {
-        display: block;
-        width: 40%;
-        height: 100%;
-        border-radius: 2px;
-        background: rgba(255, 255, 255, 0.55);
-        animation: splash-slide 1.3s ease-in-out infinite;
-      }
-      html[data-theme="light"] .boot-splash .mark {
-        background: linear-gradient(145deg, #fffdf8, #ece7dd);
-        border-color: rgba(0, 0, 0, 0.08);
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
-      }
-      html[data-theme="light"] .boot-splash .mark::after {
-        border-color: rgba(0, 0, 0, 0.45);
-        border-right-color: transparent;
-        border-bottom-color: transparent;
-      }
-      html[data-theme="light"] .boot-splash .bar {
-        background: rgba(0, 0, 0, 0.1);
-      }
-      html[data-theme="light"] .boot-splash .bar i {
-        background: rgba(0, 0, 0, 0.35);
-      }
-      @keyframes splash-spin {
-        to {
-          transform: rotate(360deg);
-        }
-      }
-      @keyframes splash-slide {
-        0% {
-          transform: translateX(-110%);
-        }
-        100% {
-          transform: translateX(320%);
-        }
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .boot-splash .mark::after,
-        .boot-splash .bar i {
-          animation: none;
-        }
-      }
-    </style>
+    <!-- 首帧主题 + 骨架样式：同步阻塞加载，保证窗口 show 时配色与骨架已就绪 -->
+    <script src="/boot-prelude.js"></script>
+    <link rel="stylesheet" href="/boot.css" />
   </head>
   <body>
     <div id="app">
@@ -196,41 +39,7 @@
       </div>
     </div>
     <script type="module" src="/main.ts"></script>
-    <script>
-      /*
-       * 骨架里程碑（只打 console，**不再改标题**）。
-       *
-       * 为什么把原来的 `document.title = 'stash-ready'` 删掉：它曾被当成「骨架已上屏」的
-       * 信号去驱动主进程 `show()`，而实测它只证明「DOM 解析完了」：
-       *
-       *     84ms parsed（骨架进 DOM）  170ms title-set  **364ms ready-to-show（首帧才提交）**
-       *
-       * 按 title 显示窗口 = 窗口里先空 ~140ms（冷启动可达数秒）—— 就是用户说的「黑框」。
-       * 现在主进程只等 `ready-to-show`（见 main.ts 的注释），这个信号没有存在理由了；
-       * 它还顺带把任务栏 / Alt-Tab 的窗口标题改成了「stash-ready」，本身就是个 bug。
-       */
-      (function () {
-        var t = function (tag) {
-          try {
-            console.log('[splash] ' + tag + ' t=' + Math.round(performance.now()) + 'ms')
-          } catch (e) {
-            /* ignore */
-          }
-        }
-        t('parsed')
-        // 这两条只是里程碑：隐藏窗口里 rAF 会被节流（实测 parsed 87ms → raf1 316ms），
-        // 所以**绝不能**再拿 rAF 当「已绘制」的判据。
-        requestAnimationFrame(function () {
-          t('raf1')
-          requestAnimationFrame(function () {
-            t('raf2')
-          })
-        })
-        setTimeout(function () {
-          t('timer80')
-        }, 80)
-      })()
-    </script>
-    </script>
+    <!-- 首帧里程碑日志（仅 console） -->
+    <script src="/boot-metrics.js"></script>
   </body>
 </html>

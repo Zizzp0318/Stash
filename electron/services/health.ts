@@ -7,6 +7,7 @@
 // 边界：本模块只**报告**与**按用户明确指令清理索引行**，
 // 绝不自动删磁盘上的任何用户文件。
 import { readdirSync, rmSync, statSync } from 'fs'
+import { stat } from 'fs/promises'
 import { join } from 'path'
 import { requireCurrent, getLibrary, pruneUnlinkedTags } from './library'
 import { isThumbHash, resolveInLib } from './paths'
@@ -100,16 +101,21 @@ export interface ScanResult {
 }
 
 /**
- * 慢：逐个 statSync 核对磁盘。
+ * 慢：逐个 stat 核对磁盘。
  *
  * 为什么值得做全量核对而不只读 `missing` 标记：标记是监听器写进去的，
  * 监听失效时它**永远是 0**，光看标记会报「一切正常」——那正是用户最需要答案的时候。
  * 所以这是**用户显式点「开始体检」才跑**的动作，不挂在面板打开时自动跑。
  *
+ * 为什么是 async：原实现逐行同步 `statSync` + 同步 UPDATE，10 万行 / 机械盘 / 网络盘下会把
+ * 主进程事件循环连续占住数秒到数十秒（所有 IPC 排队、界面冻结）。现在按 16 行一批走
+ * `fs/promises.stat`（libuv 线程池），每批之间天然让位；批内 await 之后复核库身份，
+ * 中途切库/关库直接抛 `ERR_LIBRARY_CHANGED` 放弃本轮（避免把旧库的结果写进新库）。
+ *
  * 顺手把 `missing` 标记按磁盘实况改写，让网格的灰卡样式与之一致（索引自愈）。
  */
-export function scanMissing(): ScanResult {
-  const { db, path } = requireCurrent()
+export async function scanMissing(): Promise<ScanResult> {
+  const { db, path: libPath } = requireCurrent()
   // 回收站里的行由回收站自己管理（还原/彻底删除），不参与库体检
   const rows = db
     .prepare('SELECT id, name, rel_path, missing FROM assets WHERE deleted_at IS NULL')
@@ -119,25 +125,34 @@ export function scanMissing(): ScanResult {
   let gone = 0
   let flagFixed = 0
   const samples: string[] = []
+  const BATCH = 16
 
-  for (const r of rows) {
-    // statSync 而不是 existsSync：existsSync 对「目录」也返回 true，
-    // 同名目录（rel_path 指向目录）会被误判成「文件还在」。
-    // 越界的 rel_path（被构造过的库）由 resolveInLib 抛错 → 同样按「不在磁盘上」统计。
-    let ok = false
-    try {
-      ok = statSync(resolveInLib(path, r.rel_path)).isFile()
-    } catch {
-      ok = false
-    }
-    const shouldBeMissing = ok ? 0 : 1
-    if (shouldBeMissing) {
-      gone++
-      if (samples.length < 8) samples.push(r.name)
-    }
-    if (shouldBeMissing !== r.missing) {
-      setFlag.run(shouldBeMissing, r.id)
-      flagFixed++
+  for (let start = 0; start < rows.length; start += BATCH) {
+    const batch = rows.slice(start, start + BATCH)
+    const oks = await Promise.all(
+      batch.map(async (r) => {
+        // stat 而不是 existsSync：existsSync 对「目录」也返回 true，
+        // 同名目录（rel_path 指向目录）会被误判成「文件还在」。
+        // 越界的 rel_path（被构造过的库）由 resolveInLib 抛错 → 同样按「不在磁盘上」统计。
+        try {
+          return (await stat(resolveInLib(libPath, r.rel_path))).isFile()
+        } catch {
+          return false
+        }
+      })
+    )
+    if (getLibrary()?.path !== libPath) throw new Error('ERR_LIBRARY_CHANGED')
+    for (let k = 0; k < batch.length; k++) {
+      const r = batch[k]
+      const shouldBeMissing = oks[k] ? 0 : 1
+      if (shouldBeMissing) {
+        gone++
+        if (samples.length < 8) samples.push(r.name)
+      }
+      if (shouldBeMissing !== r.missing) {
+        setFlag.run(shouldBeMissing, r.id)
+        flagFixed++
+      }
     }
   }
   return { checked: rows.length, missing: gone, samples, flagFixed }
@@ -160,8 +175,8 @@ export interface CleanMissingResult {
  * 素材行删掉后 asset_tags 靠外键 CASCADE 消失，挂在它们上的标签可能归零，
  * 所以候选集**必须在 DELETE 之前取**（同 assets.ts 的 deleteAssets 那条铁律）。
  */
-export function cleanMissing(): CleanMissingResult {
-  const { db, path } = requireCurrent()
+export async function cleanMissing(): Promise<CleanMissingResult> {
+  const { db, path: libPath } = requireCurrent()
   const rows = db
     .prepare('SELECT id, rel_path, content_hash FROM assets WHERE missing=1 AND deleted_at IS NULL')
     .all() as Array<{ id: number; rel_path: string; content_hash: string | null }>
@@ -178,13 +193,17 @@ export function cleanMissing(): CleanMissingResult {
   let freed = 0
   for (const row of rows) {
     // 落刀前复核：文件又回来了就留下这一行（宁可少删，不可错删）
+    // 用异步 stat：每行 await 一次天然让位（大库/网络盘下不再整段占住主进程事件循环）
+    let stillThere = false
     try {
-      if (statSync(resolveInLib(path, row.rel_path)).isFile()) {
-        db.prepare('UPDATE assets SET missing=0 WHERE id=?').run(row.id)
-        continue
-      }
+      stillThere = (await stat(resolveInLib(libPath, row.rel_path))).isFile()
     } catch {
       /* 确实不在了（或 rel_path 越界）→ 继续删这一行 */
+    }
+    if (getLibrary()?.path !== libPath) throw new Error('ERR_LIBRARY_CHANGED')
+    if (stillThere) {
+      db.prepare('UPDATE assets SET missing=0 WHERE id=?').run(row.id)
+      continue
     }
     try {
       del.run(row.id)
@@ -195,7 +214,7 @@ export function cleanMissing(): CleanMissingResult {
     // 同 hash 仍被别的素材引用时，缓存要留着
     const hash = row.content_hash
     if (isThumbHash(hash) && !(stillUsed.get(hash) as { c: number }).c) {
-      const dir = join(path, '.thumbs', hash)
+      const dir = join(libPath, '.thumbs', hash)
       try {
         freed += dirSize(dir)
         rmSync(dir, { recursive: true, force: true })

@@ -1,6 +1,27 @@
 import { resolve } from 'path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
+import type { Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
+
+/**
+ * 开发期 CSP（仅 `serve` 生效）：生产口径的 `script-src 'self'` / `connect-src 'self'`
+ * 会挡住 Vite HMR 的 WebSocket 与注入脚本，所以只在 dev 放宽这两项；
+ * 打包产物仍用 index.html 里那份严格策略（见 src/index.html 顶部说明）。
+ */
+const DEV_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: stash:; media-src 'self' blob: stash:; font-src 'self' data:; connect-src 'self' ws: http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+
+function stashDevCspPlugin(): Plugin {
+  return {
+    name: 'stash-dev-csp',
+    apply: 'serve',
+    transformIndexHtml(html: string): string {
+      const re = /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")[^"]*(")/
+      if (!re.test(html)) throw new Error('stash-dev-csp: 未找到 CSP meta（index.html 结构变了？）')
+      return html.replace(re, `$1${DEV_CSP}$2`)
+    }
+  }
+}
 
 export default defineConfig({
   main: {
@@ -40,7 +61,7 @@ export default defineConfig({
   },
   renderer: {
     root: 'src',
-    plugins: [vue()],
+    plugins: [vue(), stashDevCspPlugin()],
     build: {
       rollupOptions: {
         input: resolve('src/index.html')

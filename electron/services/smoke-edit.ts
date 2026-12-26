@@ -856,7 +856,15 @@ export async function runSmokeEdit(win: BrowserWindow): Promise<void> {
     const u8ScrollPosReady = await waitFor(
       async () =>
         ((await js(
-          `(() => { const w = document.querySelector('.grid-wrap'); return !!w && w.scrollTop > 240 && !!document.querySelector('[data-to-top]') })()`
+          `(() => {
+            const w = document.querySelector('.grid-wrap')
+            const b = document.querySelector('[data-to-top]')
+            if (!w || !b || w.scrollTop <= 240) return false
+            // 入场动画（translateY(10px)→0，160ms）播完再量稳定几何：动画途中本来就有 10px 位移，
+            // 那是过渡而不是布局问题（旧实现把整个批量条的 raise 动画误套上来，才会连横向都偏移/重叠）
+            const t = getComputedStyle(b).transform
+            return t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'
+          })()`
         )) as boolean) === true,
       8000
     )

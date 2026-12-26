@@ -1382,7 +1382,7 @@ export async function runSmokeVScroll(win: BrowserWindow): Promise<void> {
         bandH: hh == null || Number.isNaN(hh) ? null : Math.round(hh),
         viewTop: mqr ? Math.round(mqr.top - wr.top) : null,
         viewBottom: mqr ? Math.round(mqr.bottom - wr.top) : null,
-        selIds: [...document.querySelectorAll('.masonry-card.selected')].map((c) => Number(c.dataset.id)),
+        selIds: (window.__vsDebug && window.__vsDebug()) ? (window.__vsDebug().selIds || []) : [],
         rendered: document.querySelectorAll('.masonry-card').length,
         wrap: {
           top: Math.round(wr.top),

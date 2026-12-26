@@ -154,7 +154,17 @@ function frameGapsOk(): boolean {
   if (performance.now() - lastGapAt > 1000) return true
   if (frameGaps.length < 10) return true
   const sorted = [...frameGaps].sort((a, b) => a - b)
-  return (sorted[Math.floor(sorted.length * 0.95)] ?? 0) <= BOOT_FRAME_P95_MS
+  const median = sorted[Math.floor(sorted.length * 0.5)] ?? 0
+  const p95 = sorted[Math.floor(sorted.length * 0.95)] ?? 0
+  /*
+   * 为什么不是绝对阈值（旧实现 `p95 <= 40ms` 曾让 --smoke-boot E 段永不成立）：
+   * 窗口被遮挡 / 后台 / 省电模式时 Chromium 会把 rAF **降频但不停**（实测 ~13fps、间隔 ~75ms），
+   * 「1 秒无帧」的豁免不触发、绝对阈值又永远超 → 只有 30s 硬闸兜底，骨架滞留。
+   * 这里把持续低帧率视为「环境在节流、这一项没有判断力」（主判据 ping RTT 照常兜底），
+   * 只在帧间隔相对自身基线突然抖动（真卡顿）时才判失败。
+   */
+  if (median > 24) return true
+  return p95 <= Math.max(BOOT_FRAME_P95_MS, median * 2.5)
 }
 
 /**

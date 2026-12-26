@@ -3,7 +3,7 @@ import { rm } from 'fs/promises'
 import { join, dirname, basename, relative, isAbsolute, resolve } from 'path'
 import { openDatabase, SCHEMA_VERSION, type DB } from './db'
 import { addRecentLibrary, listRecentLibraries, removeRecentLibrary } from './config'
-import { isThumbHash, resolveInLib, subtreeOfPath, validateName } from './paths'
+import { hasHiddenTopSegment, isThumbHash, resolveInLib, subtreeOfPath, validateName } from './paths'
 import { isBusyRenameError, renameWithRetry } from './fsutil'
 import { uniqueName } from './naming'
 import {
@@ -341,7 +341,7 @@ async function relocateUnlocked(
     | { id: number; path: string; name: string }
     | undefined
   if (!row) throw new Error('ERR_FOLDER_NOT_FOUND')
-  if (row.path.startsWith('.')) throw new Error('ERR_PROTECTED_FOLDER')
+  if (hasHiddenTopSegment(row.path)) throw new Error('ERR_PROTECTED_FOLDER')
 
   const parentPath = newParentPath ?? parentPathOf(row.path)
   // 同父同名 = 什么都不用做。移动时这条同时兜住「拖回原处」（用户手抖落回原位置）
@@ -593,7 +593,8 @@ async function moveFolderUnlocked(
     | { id: number; path: string; name: string }
     | undefined
   if (!row) throw new Error('ERR_FOLDER_NOT_FOUND')
-  if (row.path.startsWith('.')) throw new Error('ERR_PROTECTED_FOLDER')
+  // 规范化后的首段判据：`x/../.thumbs` 这类手工构造的路径同样要挡（原 `startsWith('.')` 只看原文）
+  if (hasHiddenTopSegment(row.path)) throw new Error('ERR_PROTECTED_FOLDER')
 
   let targetPath = ''
   if (targetParentId != null) {
@@ -840,8 +841,8 @@ async function deleteFolderUnlocked(
   const { db, path: libPath } = requireCurrent()
   const row = db.prepare('SELECT id, path FROM folders WHERE id=?').get(id) as { id: number; path: string } | undefined
   if (!row) throw new Error('ERR_FOLDER_NOT_FOUND')
-  // 库内的隐藏目录（.thumbs 等）永远不该被当普通文件夹删掉
-  if (row.path.startsWith('.')) throw new Error('ERR_PROTECTED_FOLDER')
+  // 库内的隐藏目录（.thumbs 等）永远不该被当普通文件夹删掉；按规范化首段判（防 `x/../.thumbs` 绕过）
+  if (hasHiddenTopSegment(row.path)) throw new Error('ERR_PROTECTED_FOLDER')
 
   const sub = subtreeRows(db, row.path)
   const subIds = sub.map((f) => f.id)
@@ -913,7 +914,7 @@ async function deleteFolderUnlocked(
     // 回收站文件清理（库内 `.trash/`，尽力而为；删不掉只是留个孤儿文件，不影响删除结果）
     for (const t of trashedRows) {
       try {
-        const trashAbs = resolveInLib(libPath, t.rel_path)
+        const trashAbs = resolveInLib(libPath, t.rel_path, { allowTrash: true })
         if (existsSync(trashAbs)) unlinkSync(trashAbs)
       } catch {
         /* ignore */

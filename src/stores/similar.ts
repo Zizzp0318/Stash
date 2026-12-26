@@ -50,6 +50,22 @@ export const useSimilarStore = defineStore('similar', () => {
   const error = ref<string | null>(null)
   const groups = ref<StashSimilarGroup[]>([])
   const results = ref<Record<string, SimilarResult>>({})
+  /**
+   * 被标记为「误报 / 忽略」的组签名集合。只做标记：组仍在列表原位显示（灰化 + 徽标），
+   * 不删除文件、不隐藏、不计入待处理；签名按成员内容 hash + 检测方式生成并持久到 localStorage，
+   * 重新检测到同一批图时自动恢复忽略标记。
+   */
+  const IGNORE_KEY = 'stash.similar.ignored.v1'
+  function loadIgnored(): Set<string> {
+    try {
+      const raw = localStorage.getItem(IGNORE_KEY)
+      const arr = raw ? JSON.parse(raw) : []
+      return new Set(Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [])
+    } catch {
+      return new Set()
+    }
+  }
+  const ignoredKeys = ref<Set<string>>(loadIgnored())
   const meta = ref<SimilarMeta | null>(null)
   /** 当前检测范围：null = 全库（所有素材）；数字 = 该文件夹及其子文件夹 */
   const scopeFolderId = ref<number | null>(null)
@@ -99,8 +115,74 @@ export const useSimilarStore = defineStore('similar', () => {
     }
   }
 
-  /** 工具栏按钮角标：当前范围内、本次会话尚未处理的组数 */
-  const pendingGroups = computed(() => groups.value.filter((g) => !results.value[g.id]).length)
+  function persistIgnored(): void {
+    try {
+      localStorage.setItem(IGNORE_KEY, JSON.stringify([...ignoredKeys.value]))
+    } catch {
+      /* 存不下（配额/隐私模式）就只在本次会话生效 */
+    }
+  }
+  /** 组签名：检测方式 + 成员内容 hash（无 hash 退化为 id）。同一批图重新扫到仍能匹配上 */
+  function groupKey(g: StashSimilarGroup): string {
+    const parts = g.members
+      .map((m) => m.hash || `#${m.id}`)
+      .slice()
+      .sort()
+    return `${mode.value}|${parts.join(',')}`
+  }
+  function isIgnored(g: StashSimilarGroup): boolean {
+    return ignoredKeys.value.has(groupKey(g))
+  }
+  function ignoreGroup(g: StashSimilarGroup): void {
+    const next = new Set(ignoredKeys.value)
+    next.add(groupKey(g))
+    ignoredKeys.value = next
+    persistIgnored()
+  }
+  function unignoreGroup(g: StashSimilarGroup): void {
+    const next = new Set(ignoredKeys.value)
+    next.delete(groupKey(g))
+    ignoredKeys.value = next
+    persistIgnored()
+  }
+  /**
+   * 清除忽略标记。`targets` = 只清这批分组对应的签名（「已忽略 N」按钮的 N 只数当前结果集，
+   * 点击范围必须与计数一致 —— 不能把其它检测方式 / 其它库 / 其它范围的忽略标记一起抹掉）；
+   * 不传 = 清空全部（留给「恢复全部」类入口/测试）。返回实际清除的签名数。
+   */
+  function clearIgnored(targets?: StashSimilarGroup[]): number {
+    if (!targets) {
+      const n = ignoredKeys.value.size
+      ignoredKeys.value = new Set()
+      try {
+        localStorage.removeItem(IGNORE_KEY)
+      } catch {
+        /* ignore */
+      }
+      return n
+    }
+    const keys = new Set(targets.map((g) => groupKey(g)).filter((k) => ignoredKeys.value.has(k)))
+    if (!keys.size) return 0
+    const next = new Set(ignoredKeys.value)
+    for (const k of keys) next.delete(k)
+    ignoredKeys.value = next
+    if (next.size) persistIgnored()
+    else {
+      try {
+        localStorage.removeItem(IGNORE_KEY)
+      } catch {
+        /* ignore */
+      }
+    }
+    return keys.size
+  }
+  /** 当前结果里被忽略的组数 */
+  const ignoredCount = computed(() => groups.value.filter((g) => isIgnored(g)).length)
+
+  /** 工具栏按钮角标：当前范围内、本次会话尚未处理的组数（忽略的误报组不算待处理） */
+  const pendingGroups = computed(
+    () => groups.value.filter((g) => !results.value[g.id] && !isIgnored(g)).length
+  )
 
   async function fetchScan(): Promise<void> {
     const r = await window.stash.similar.scan({
@@ -363,6 +445,13 @@ export const useSimilarStore = defineStore('similar', () => {
     scopeLabel,
     progress,
     pendingGroups,
+    ignoredKeys,
+    ignoredCount,
+    groupKey,
+    isIgnored,
+    ignoreGroup,
+    unignoreGroup,
+    clearIgnored,
     mode,
     colorVeto,
     structDiff,

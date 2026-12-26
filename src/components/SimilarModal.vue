@@ -9,6 +9,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useSimilarStore, type SimilarResult } from '../stores/similar'
+import SimilarCompare from './SimilarCompare.vue'
 import { useAssetStore } from '../stores/assets'
 import { fmtSize } from '../utils/format'
 import type { StashSimilarGroup, StashSimilarItem } from '../env'
@@ -42,6 +43,11 @@ const retried = new Set<number>()
 /** 已经发起过 detail 缩略图生成的素材（避免重复 ensure） */
 const ensured = new Set<number>()
 let toastTimer: number | null = null
+
+/* ==================== 大图对比层 ==================== */
+const compareOpen = ref(false)
+const compareA = ref(0)
+const compareB = ref(0)
 
 const ICON_TRASH =
   '<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M2.4 3.8h9.2M5.4 3.8V2.6h3.2v1.2M3.6 3.8l.5 7.1h5.8l.5-7.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.7 6v3.2M8.3 6v3.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>'
@@ -93,33 +99,53 @@ const filters = computed(() => [
 const stats = computed(() => {
   const all = allGroups.value
   let done = 0
+  let ignored = 0
   let delCount = 0
   let freed = 0
+  let potential = 0
   for (const g of all) {
     const r = similar.results[g.id]
-    if (!r) continue
-    done++
-    delCount += r.del.length
-    freed += r.freed
+    if (r) {
+      done++
+      delCount += r.del.length
+      freed += r.freed
+      continue
+    }
+    if (similar.isIgnored(g)) {
+      ignored++
+      continue
+    }
+    potential += g.reclaim
   }
-  const potential = all.reduce((s, g) => s + g.reclaim, 0)
-  return { total: all.length, done, delCount, freed, potential }
+  return {
+    total: all.length,
+    done,
+    ignored,
+    resolved: done + ignored,
+    delCount,
+    freed,
+    potential
+  }
 })
 
 const subText = computed(() => {
   if (busy.value) return `正在检测「${similar.scopeLabel}」…`
-  const { total, done, freed, potential } = stats.value
+  const { total, done, ignored, resolved, freed, potential } = stats.value
   const parts: string[] = [`${similar.scopeLabel} · 共 ${total} 组`]
-  if (done === 0) parts.push(`可释放约 ${fmtSize(potential)}`)
-  else if (done === total) {
+  if (resolved === 0) {
+    parts.push(`可释放约 ${fmtSize(potential)}`)
+  } else if (resolved === total) {
     parts.push('已全部处理')
-    parts.push(freed > 0 ? `已释放 ${fmtSize(freed)}` : '全部保留')
+    if (freed > 0) parts.push(`已释放 ${fmtSize(freed)}`)
+    if (ignored > 0) parts.push(`已忽略 ${ignored} 组`)
+    if (freed === 0 && ignored === 0) parts.push('全部保留')
   } else {
     parts.push(`已处理 ${done} / ${total}`)
+    if (ignored > 0) parts.push(`已忽略 ${ignored} 组`)
     if (freed > 0) parts.push(`已释放 ${fmtSize(freed)}`)
   }
   const mt = similar.meta
-  if (done < total && mt) {
+  if (resolved < total && mt) {
     if (similar.mode === 'cnn') {
       parts.push(`阈值 余弦 ≥ ${(mt.thresholds.cosine ?? 0.9).toFixed(2)}${similar.colorVeto ? ' · 颜色否决 开' : ''}`)
     } else if (similar.mode === 'struct') {
@@ -135,7 +161,7 @@ const subText = computed(() => {
 
 const barWidth = computed(() => {
   if (busy.value || stats.value.total === 0) return '0%'
-  return ((stats.value.done / stats.value.total) * 100).toFixed(1) + '%'
+  return ((stats.value.resolved / stats.value.total) * 100).toFixed(1) + '%'
 })
 
 const activeIndex = computed(() => visible.value.findIndex((g) => g.id === activeId.value))
@@ -146,6 +172,11 @@ const activeGroup = computed<StashSimilarGroup | null>(() => {
 const resultOfActive = computed<SimilarResult | null>(() => {
   const g = activeGroup.value
   return g ? similar.results[g.id] ?? null : null
+})
+/** 当前组是否被用户标记为「误报 / 忽略」（只做标记，组不消失、文件不动） */
+const activeIgnored = computed(() => {
+  const g = activeGroup.value
+  return g ? similar.isIgnored(g) : false
 })
 
 const pendingSel = computed(() => {
@@ -158,6 +189,7 @@ const pendingSel = computed(() => {
     delBytes: 0
   }
   if (!g) return empty
+  if (activeIgnored.value) return empty
   const act = acts.value
   const del = g.members.filter((m) => act[m.id] === 'del')
   const keep = g.members.filter((m) => act[m.id] === 'keep')
@@ -258,7 +290,7 @@ const doneView = computed<DoneView | null>(() => {
   if (similar.error) return { kind: 'error', text: similar.error }
   if (!similar.groups.length) return { kind: 'empty' }
   if (!visible.value.length) return { kind: 'emptyFiltered' }
-  const allDone = visible.value.every((g) => !!similar.results[g.id])
+  const allDone = visible.value.every((g) => !!similar.results[g.id] || similar.isIgnored(g))
   return allDone ? { kind: 'allDone' } : { kind: 'pick' }
 })
 
@@ -353,12 +385,12 @@ function pickActive(advanceFrom?: string): void {
   if (advanceFrom !== undefined) {
     const idx = vis.findIndex((g) => g.id === advanceFrom)
     const ordered = idx >= 0 ? vis.slice(idx + 1).concat(vis.slice(0, idx + 1)) : vis
-    const next = ordered.find((g) => !similar.results[g.id])
+    const next = ordered.find((g) => !similar.results[g.id] && !similar.isIgnored(g))
     activeId.value = next ? next.id : null
     return
   }
   if (activeId.value && vis.some((g) => g.id === activeId.value)) return
-  const pend = vis.filter((g) => !similar.results[g.id])
+  const pend = vis.filter((g) => !similar.results[g.id] && !similar.isIgnored(g))
   activeId.value = pend.length ? pend[0].id : null
 }
 
@@ -460,11 +492,15 @@ watch(
   (isOpen) => {
     if (isOpen) {
       hideToast()
+      compareOpen.value = false
       if (similar.scanned && !busy.value) pickActive()
     } else {
       hideToast()
       acts.value = {}
       confirmAll.value = false
+      // 外部关闭（切库/删库触发 similar.reset()）不一定走 close()：对比层状态必须一起复位，
+      // 否则下次打开弹窗选第一组时对比层自动弹出，且 onKey 的 compareOpen 分支会让 ←/→ 失效
+      compareOpen.value = false
     }
   }
 )
@@ -488,7 +524,7 @@ function showToast(text: string, groupId: string | null, ms = 4200): void {
 
 /* ==================== 选择 / 提交 ==================== */
 function toggleMark(g: StashSimilarGroup, m: StashSimilarItem, act: 'keep' | 'del'): void {
-  if (resultOf(g) || busyId.value) return
+  if (resultOf(g) || busyId.value || similar.isIgnored(g)) return
   const cur = acts.value[m.id]
   acts.value = { ...acts.value, [m.id]: cur === act ? undefined : act }
   confirmAll.value = false
@@ -496,7 +532,7 @@ function toggleMark(g: StashSimilarGroup, m: StashSimilarItem, act: 'keep' | 'de
 
 function toggleAllDel(): void {
   const g = activeGroup.value
-  if (!g || resultOf(g) || busyId.value) return
+  if (!g || resultOf(g) || busyId.value || similar.isIgnored(g)) return
   const allDel = g.members.every((m) => acts.value[m.id] === 'del')
   const next: Record<number, Mark> = {}
   if (!allDel) for (const m of g.members) next[m.id] = 'del'
@@ -506,13 +542,13 @@ function toggleAllDel(): void {
 
 async function keepAll(): Promise<void> {
   const g = activeGroup.value
-  if (!g || resultOf(g) || busyId.value) return
+  if (!g || resultOf(g) || busyId.value || similar.isIgnored(g)) return
   await submit(g, [], g.members.map((m) => m.id), `已保留${countWord(g.members.length)} · 跳过本组`)
 }
 
 async function apply(): Promise<void> {
   const g = activeGroup.value
-  if (!g || resultOf(g) || applyDisabled.value || busyId.value) return
+  if (!g || resultOf(g) || applyDisabled.value || busyId.value || similar.isIgnored(g)) return
   const s = pendingSel.value
   if (s.allDel) {
     if (!confirmAll.value) {
@@ -643,12 +679,88 @@ async function cycleStructDiff(): Promise<void> {
   await similar.setStructDiff(next)
 }
 
+/* ==================== 忽略（误报标记） ==================== */
+/**
+ * 忽略只做标记：不改文件、不写 `similar.results`、不隐藏组。
+ * 本组留在列表原位（灰化 + 「已忽略」徽标），不再计入待处理；可随时「取消忽略」或点列表上的已忽略徽标恢复。
+ * 忽略签名持久到 localStorage，重新检测到同一批图时自动带上标记。
+ */
+function ignoreActive(): void {
+  const g = activeGroup.value
+  if (!g || busy.value || resultOf(g) || activeIgnored.value || busyId.value) return
+  similar.ignoreGroup(g)
+  acts.value = {}
+  confirmAll.value = false
+  showToast('已忽略本组（误报）· 仍保留在列表中，可随时取消', null, 3600)
+}
+
+function unignoreActive(): void {
+  const g = activeGroup.value
+  if (!g || busy.value || !activeIgnored.value) return
+  similar.unignoreGroup(g)
+  acts.value = {}
+  confirmAll.value = false
+  showToast('已取消忽略，恢复为待处理', null, 2600)
+}
+
+function clearAllIgnored(): void {
+  if (busy.value || busyId.value) return
+  const n = stats.value.ignored
+  if (n <= 0) return
+  // 只恢复「当前结果集里这 N 组」的忽略标记：别把其它检测方式 / 其它库 / 其它范围的标记一起清掉
+  const restored = similar.clearIgnored(similar.groups)
+  acts.value = {}
+  confirmAll.value = false
+  showToast(`已恢复 ${restored || n} 组忽略标记，重新计入待处理`, null, 3000)
+}
+
+/* ==================== 大图对比 ==================== */
+/** 打开大图对比：A = 传入的那张（没传用推荐保留）；B = 推荐保留或另一张 */
+function openCompare(anchorId?: number): void {
+  const g = activeGroup.value
+  if (!g || g.members.length < 2) return
+  const ids = g.members.map((m) => m.id)
+  let a = anchorId != null && ids.includes(anchorId) ? anchorId : (ids.includes(g.recommended) ? g.recommended : ids[0])
+  let b = ids.includes(g.recommended) && g.recommended !== a ? g.recommended : ids.find((id) => id !== a) ?? ids[0]
+  if (a === b) {
+    // 只有一张可选（理论上进不来），兜底
+    b = ids.find((id) => id !== a) ?? a
+  }
+  compareA.value = a
+  compareB.value = b
+  compareOpen.value = true
+  hideToast()
+}
+function closeCompare(): void {
+  compareOpen.value = false
+}
+/** 对比层的选择只做标记（acts），真正删除仍走主弹窗的「移入回收站」确认 + 撤销 */
+function onCompareDecide(p: { delId?: number; keepId?: number; allKeep?: boolean }): void {
+  const g = activeGroup.value
+  if (!g || resultOfActive.value || activeIgnored.value) {
+    compareOpen.value = false
+    return
+  }
+  const next = { ...acts.value }
+  if (p.allKeep) {
+    for (const m of g.members) next[m.id] = 'keep'
+  } else {
+    if (p.keepId != null) next[p.keepId] = 'keep'
+    if (p.delId != null) next[p.delId] = 'del'
+  }
+  acts.value = next
+  confirmAll.value = false
+  compareOpen.value = false
+}
+
 /* ==================== 关闭 / 键盘 ==================== */
 function close(): void {
+  compareOpen.value = false
   similar.closeModal()
 }
 function onKey(e: KeyboardEvent): void {
   if (!similar.open) return
+  if (compareOpen.value) return
   if (e.key === 'Escape') {
     e.preventDefault()
     close()
@@ -788,8 +900,19 @@ onBeforeUnmount(() => {
                 >AI 特征</button>
               </div>
               <div class="sm-progress">
-                <span>待处理 <b>{{ stats.total - stats.done }}</b> 组</span>
-                <span class="sm-done-txt">{{ busy ? '扫描中…' : `已处理 ${stats.done}` }}</span>
+                <span>待处理 <b>{{ stats.total - stats.resolved }}</b> 组</span>
+                <span class="sm-done-txt">
+                  <button
+                    v-if="stats.ignored > 0"
+                    type="button"
+                    class="sm-ignorelink"
+                    data-sm-clear-ignored
+                    title="点击取消全部忽略标记，恢复为待处理"
+                    @click="clearAllIgnored"
+                  >已忽略 {{ stats.ignored }}</button>
+                  <template v-if="stats.ignored > 0"> · </template>
+                  {{ busy ? '扫描中…' : `已处理 ${stats.done}` }}
+                </span>
               </div>
               <div class="sm-bar"><i :style="{ width: barWidth }"></i></div>
               <div class="sm-list" data-sm-list>
@@ -806,7 +929,11 @@ onBeforeUnmount(() => {
                     :key="g.id"
                     type="button"
                     class="sm-li"
-                    :class="{ active: g.id === activeId, done: !!resultOf(g) }"
+                    :class="{
+                      active: g.id === activeId,
+                      done: !!resultOf(g),
+                      ignored: similar.isIgnored(g) && !resultOf(g)
+                    }"
                     :data-sm-group="g.id"
                     @click="selectGroup(g.id)"
                   >
@@ -825,7 +952,15 @@ onBeforeUnmount(() => {
                       <span class="sm-li-sub">{{ listSub(g) }}</span>
                     </span>
                     <span
-                      v-if="resultOf(g)"
+                      v-if="similar.isIgnored(g) && !resultOf(g)"
+                      class="sm-pill ignored"
+                      data-sm-li-ignored
+                    >
+                      <svg viewBox="0 0 14 14" fill="none"><path d="M1.6 7s2-3.8 5.4-3.8S12.4 7 12.4 7s-2 3.8-5.4 3.8S1.6 7 1.6 7z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="7" cy="7" r="1.7" stroke="currentColor" stroke-width="1.2"/><path d="M2 12L12 2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                      已忽略
+                    </span>
+                    <span
+                      v-else-if="resultOf(g)"
                       class="sm-pill"
                       :class="(resultOf(g)?.del.length ?? 0) > 0 ? 'del' : 'kept'"
                     >{{ pillText(g) }}</span>
@@ -900,9 +1035,20 @@ onBeforeUnmount(() => {
                   <span class="sm-kind" :class="activeGroup.kind">
                     {{ activeGroup.kind === 'exact' ? '字节相同' : (similar.mode === 'cnn' ? 'AI 相似' : similar.mode === 'struct' ? '结构相似' : '近似重复') }}
                   </span>
+                  <span v-if="activeIgnored" class="sm-igbadge" data-sm-ignored-badge>已忽略 · 误报</span>
                   <span class="sm-sim">
                     {{ activeGroup.kind === 'exact' ? '内容校验一致' : `相似度 ${activeGroup.sim}%` }}
                   </span>
+                  <button
+                    type="button"
+                    class="sm-cmp-open"
+                    data-sm-open-compare
+                    title="打开大图对比（并排 / 滑动 / 叠加 / 差异热力图）"
+                    @click="openCompare()"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none"><rect x="1.8" y="3.2" width="5.2" height="9.6" rx="1.2" stroke="currentColor" stroke-width="1.25"/><rect x="9" y="3.2" width="5.2" height="9.6" rx="1.2" stroke="currentColor" stroke-width="1.25"/><path d="M7 8h2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                    大图对比
+                  </button>
                   <div class="sm-nav">
                     <button
                       type="button"
@@ -939,10 +1085,10 @@ onBeforeUnmount(() => {
                       v-for="(m, idx) in activeGroup.members"
                       :key="m.id"
                       class="sm-card"
-                      :class="cardClass(activeGroup, m)"
+                      :class="[cardClass(activeGroup, m), { 'is-ignored': activeIgnored }]"
                       :data-sm-card="m.id"
                     >
-                      <div class="sm-media">
+                      <div class="sm-media" @dblclick.stop="openCompare(m.id)">
                         <img
                           v-if="cardSrc(m)"
                           :key="m.id + ':' + (detailReady[m.id] ? 'd' : 'g') + ':' + thumbTick"
@@ -954,9 +1100,24 @@ onBeforeUnmount(() => {
                         <div v-else class="sm-media-fallback">无法预览</div>
                         <span class="sm-side">{{ letter(idx) }}</span>
                         <span
-                          v-if="activeGroup.recommended === m.id && markOf(activeGroup, m) !== 'del'"
+                          v-if="activeGroup.recommended === m.id && markOf(activeGroup, m) !== 'del' && !activeIgnored"
                           class="sm-reco"
                         >推荐保留</span>
+                        <div v-if="activeIgnored" class="sm-ignored-veil">
+                          <span class="sm-ignored-stamp">
+                            <svg viewBox="0 0 14 14" fill="none"><path d="M1.6 7s2-3.8 5.4-3.8S12.4 7 12.4 7s-2 3.8-5.4 3.8S1.6 7 1.6 7z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="7" cy="7" r="1.7" stroke="currentColor" stroke-width="1.2"/><path d="M2 12L12 2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                            已忽略 · 误报
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          class="sm-card-cmp"
+                          :data-sm-card-compare="m.id"
+                          title="用这张打开大图对比（也可双击图片）"
+                          @click.stop="openCompare(m.id)"
+                        >
+                          <svg viewBox="0 0 14 14" fill="none"><circle cx="6" cy="6" r="4.2" stroke="currentColor" stroke-width="1.3"/><path d="M9.2 9.2L12.4 12.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M4.3 6h3.4M6 4.3v3.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+                        </button>
                         <div class="sm-veil">
                           <span class="sm-veil-pill">
                             <svg viewBox="0 0 14 14" fill="none"><path d="M2.4 3.8h9.2M5.4 3.8V2.6h3.2v1.2M3.6 3.8l.5 7.1h5.8l.5-7.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /><path d="M5.7 6v3.2M8.3 6v3.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
@@ -978,7 +1139,7 @@ onBeforeUnmount(() => {
                             type="button"
                             class="sm-segbtn keep"
                             :class="{ on: markOf(activeGroup, m) === 'keep' }"
-                            :disabled="!!resultOf(activeGroup) || !!busyId"
+                            :disabled="!!resultOf(activeGroup) || !!busyId || activeIgnored"
                             data-sm-act="keep"
                             @click="toggleMark(activeGroup, m, 'keep')"
                           >
@@ -989,7 +1150,7 @@ onBeforeUnmount(() => {
                             type="button"
                             class="sm-segbtn del"
                             :class="{ on: markOf(activeGroup, m) === 'del' }"
-                            :disabled="!!resultOf(activeGroup) || !!busyId"
+                            :disabled="!!resultOf(activeGroup) || !!busyId || activeIgnored"
                             data-sm-act="del"
                             @click="toggleMark(activeGroup, m, 'del')"
                           >
@@ -1022,6 +1183,9 @@ onBeforeUnmount(() => {
                         <b>{{ countWord(activeGroup.members.length) }}都保留</b>，已跳过
                       </template>
                     </template>
+                    <template v-else-if="activeIgnored">
+                      <b>已忽略本组（误报）</b> · 仍保留在列表中，不参与待处理统计
+                    </template>
                     <template v-else-if="pendingSel.allDel">
                       <template v-if="confirmAll">
                         <b class="danger-ink">{{ countWord(activeGroup.members.length) }}都将移入回收站</b> · 再点一次确认，或点「取消都删除」
@@ -1046,7 +1210,15 @@ onBeforeUnmount(() => {
                     </template>
                   </div>
                   <div class="sm-actions">
-                    <template v-if="!resultOfActive">
+                    <template v-if="!resultOfActive && !activeIgnored">
+                      <button
+                        type="button"
+                        class="sm-btn ghost sm-ignorebtn"
+                        data-sm-ignore
+                        :disabled="!!busyId"
+                        title="检测不准？标记为误报：只做标记，不删除、不隐藏，可随时取消忽略"
+                        @click="ignoreActive"
+                      >忽略误报</button>
                       <button
                         type="button"
                         class="sm-btn ghost"
@@ -1069,6 +1241,22 @@ onBeforeUnmount(() => {
                         :disabled="applyDisabled || !!busyId"
                         @click="apply"
                       >{{ applyLabel }}</button>
+                    </template>
+                    <template v-else-if="activeIgnored">
+                      <button
+                        type="button"
+                        class="sm-btn ghost"
+                        data-sm-unignore
+                        :disabled="!!busyId"
+                        @click="unignoreActive"
+                      >取消忽略</button>
+                      <button
+                        type="button"
+                        class="sm-btn ghost"
+                        data-sm-ignored-next
+                        :disabled="!!busyId || activeIndex < 0 || activeIndex >= visible.length - 1"
+                        @click="navGroup(1)"
+                      >下一组</button>
                     </template>
                     <button
                       v-else
@@ -1136,9 +1324,9 @@ onBeforeUnmount(() => {
                   </template>
 
                   <template v-else>
-                    <h3>{{ filter === 'all' ? '全部处理完成' : '这一类已处理完' }}</h3>
+                    <h3>{{ stats.done === 0 && stats.ignored > 0 ? '全部标记为忽略' : filter === 'all' ? '全部处理完成' : '这一类已处理完' }}</h3>
                     <p data-sm-done-text>
-                      已处理 {{ stats.done }} 组 · 移入回收站 {{ stats.delCount }} 张<template v-if="stats.freed > 0"> · 释放 {{ fmtSize(stats.freed) }}</template>
+                      已处理 {{ stats.done }} 组<template v-if="stats.ignored > 0"> · 已忽略 {{ stats.ignored }} 组</template> · 移入回收站 {{ stats.delCount }} 张<template v-if="stats.freed > 0"> · 释放 {{ fmtSize(stats.freed) }}</template>
                     </p>
                     <div class="sm-done-note">
                       <svg viewBox="0 0 14 14" fill="none"><path d="M2.4 3.8h9.2M5.4 3.8V2.6h3.2v1.2M3.6 3.8l.5 7.1h5.8l.5-7.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
@@ -1167,6 +1355,17 @@ onBeforeUnmount(() => {
               </Transition>
             </section>
           </div>
+
+          <SimilarCompare
+            v-if="compareOpen && activeGroup"
+            :members="activeGroup.members"
+            :initial-a="compareA"
+            :initial-b="compareB"
+            :recommended="activeGroup.recommended"
+            :locked="!!resultOfActive || activeIgnored"
+            @close="closeCompare"
+            @decide="onCompareDecide"
+          />
         </section>
       </div>
     </Transition>
@@ -1335,6 +1534,15 @@ onBeforeUnmount(() => {
 }
 .sm-progress b { color: var(--text-1); font-weight: 600; }
 .sm-done-txt { font-size: 11.5px; color: var(--text-3); }
+.sm-ignorelink {
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  transition: color 0.15s ease;
+}
+.sm-ignorelink:hover { color: var(--text-1); }
 .sm-bar {
   flex-shrink: 0;
   height: 3px; margin: 0 16px 8px;
@@ -1377,6 +1585,12 @@ onBeforeUnmount(() => {
 }
 .sm-li-thumbs img:nth-child(2) { left: 16px; }
 .sm-li.done .sm-li-thumbs img { opacity: 0.5; }
+/* 已忽略（误报）：组留在原位，只做灰化 + 虚线徽标，不隐藏、不划红线 */
+.sm-li.ignored .sm-li-thumbs img { filter: grayscale(1); opacity: 0.48; }
+.sm-li.ignored .sm-li-name { color: var(--text-3); }
+.sm-li.ignored .sm-li-sub { opacity: 0.72; }
+.sm-li.ignored.active { background: var(--bg-hover); }
+.sm-li.ignored.active::before { background: var(--text-3); }
 .sm-li-more {
   position: absolute; right: -6px; top: -5px;
   padding: 0 4px; min-width: 16px; height: 16px;
@@ -1409,6 +1623,15 @@ onBeforeUnmount(() => {
   background: var(--accent-soft); color: var(--text-1);
   border: 1px solid var(--accent-border);
 }
+.sm-pill.ignored {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 6px;
+  background: var(--bg-input);
+  color: var(--text-3);
+  border: 1px dashed var(--border-strong, var(--border));
+  font-weight: 500;
+}
+.sm-pill.ignored svg { width: 11px; height: 11px; flex: none; }
 .sm-empty { padding: 28px 12px; text-align: center; font-size: 12px; color: var(--text-3); }
 
 /* 骨架 */
@@ -1448,7 +1671,42 @@ onBeforeUnmount(() => {
   color: var(--danger-text);
   border: 1px solid color-mix(in srgb, var(--danger) 48%, transparent);
 }
+.sm-igbadge {
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px dashed var(--border-strong, var(--border));
+  color: var(--text-3);
+  font-size: 11px; font-weight: 600; letter-spacing: 0.2px;
+  white-space: nowrap;
+}
 .sm-sim { font-size: 12px; color: var(--text-2); }
+.sm-cmp-open {
+  flex: none;
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 26px; padding: 0 10px;
+  margin-left: 4px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px; font-family: var(--font);
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.sm-cmp-open:hover { background: var(--bg-hover); color: var(--text-1); border-color: var(--border-strong, var(--border)); }
+.sm-cmp-open svg { width: 13px; height: 13px; }
+/* 卡片上的「对比」小按钮：压在图片右下角，需盖过 is-del 的 .sm-veil */
+.sm-card-cmp {
+  position: absolute; right: 8px; bottom: 8px; z-index: 4;
+  width: 24px; height: 24px;
+  display: grid; place-items: center;
+  border-radius: 7px;
+  background: rgba(12, 12, 14, 0.62);
+  color: #f2f3f5;
+  -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+.sm-card-cmp:hover { background: rgba(12, 12, 14, 0.86); transform: scale(1.06); }
+.sm-card-cmp svg { width: 13px; height: 13px; }
 .sm-nav { margin-left: auto; display: flex; gap: 2px; }
 
 .sm-metrics {
@@ -1495,6 +1753,32 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--danger) 60%, transparent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 60%, transparent);
 }
+/* 已忽略（误报）：虚线边框 + 去饱和 + 居中灰胶囊印章；不删除、不隐藏，不做红色处理 */
+.sm-card.is-ignored {
+  border-style: dashed;
+  border-color: var(--border-strong, var(--border));
+  background: var(--bg-panel);
+}
+.sm-card.is-ignored .sm-media img { filter: grayscale(0.95) brightness(0.86); }
+.sm-ignored-veil {
+  position: absolute; inset: 0; z-index: 2;
+  display: flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--bg-panel) 18%, transparent);
+  pointer-events: none;
+}
+.sm-ignored-stamp {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(18, 18, 20, 0.66);
+  border: 1px dashed rgba(255, 255, 255, 0.46);
+  color: #eef0f3;
+  font-size: 12px; font-weight: 600; letter-spacing: 0.3px;
+  white-space: nowrap;
+  -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+}
+.sm-ignored-stamp svg { width: 13px; height: 13px; flex: none; }
+.sm-compare.is-ignored .sm-seg { opacity: 0.45; }
 
 .sm-media {
   position: relative; flex: none;
@@ -1514,6 +1798,7 @@ onBeforeUnmount(() => {
 }
 .sm-card:not(.is-del):hover .sm-media img { transform: scale(1.015); }
 .sm-card.is-del .sm-media img { filter: grayscale(0.82) brightness(0.56) contrast(0.95); }
+.sm-card.is-ignored:hover .sm-media img { transform: none; }
 .sm-media-fallback {
   position: absolute; inset: 0;
   display: grid; place-items: center;
@@ -1632,6 +1917,8 @@ onBeforeUnmount(() => {
 }
 .sm-btn.ghost { border-color: var(--border); color: var(--text-2); background: transparent; }
 .sm-btn.ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-1); }
+.sm-btn.ghost.sm-ignorebtn { color: var(--text-3); }
+.sm-btn.ghost.sm-ignorebtn:hover:not(:disabled) { color: var(--text-1); }
 .sm-btn.ghost.danger-ghost {
   color: var(--danger-text);
   border-color: color-mix(in srgb, var(--danger) 36%, transparent);

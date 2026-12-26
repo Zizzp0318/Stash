@@ -510,8 +510,8 @@ export function deleteAssets(ids: number[]): {
 
   const ph = ids.map(() => '?').join(',')
   const rows = db
-    .prepare(`SELECT id, name, rel_path, content_hash FROM assets WHERE id IN (${ph})`)
-    .all(...ids) as Array<{ id: number; name: string; rel_path: string; content_hash: string | null }>
+    .prepare(`SELECT id, name, rel_path, content_hash, deleted_at FROM assets WHERE id IN (${ph})`)
+    .all(...ids) as Array<{ id: number; name: string; rel_path: string; content_hash: string | null; deleted_at: number | null }>
   const del = db.prepare('DELETE FROM assets WHERE id=?')
   const stillUsed = db.prepare('SELECT count(*) AS c FROM assets WHERE content_hash=?')
 
@@ -527,7 +527,8 @@ export function deleteAssets(ids: number[]): {
   for (const row of rows) {
     let file: string
     try {
-      file = resolveInLib(libPath, row.rel_path)
+      // 回收站里的行（deleted_at 非空）rel_path 指向 `<库>/.trash/<name>`，只对它放行这一种形态
+      file = resolveInLib(libPath, row.rel_path, { allowTrash: row.deleted_at != null })
     } catch (e) {
       // rel_path 越界（被构造过的库）：不碰库外文件，也不删索引，报失败让用户知道
       failed.push({ id: row.id, name: row.name, error: errMsg(e) })
@@ -609,7 +610,12 @@ export function trashAssets(ids: number[]): {
   db.exec('BEGIN')
   try {
     for (const row of rows) {
+      let movedFrom: string | null = null
+      let movedTo: string | null = null
       try {
+        // 单项原子性：文件移动成功但后续 DB 写失败时，回滚这一项的索引改动（SAVEPOINT），
+        // 再把已搬进回收站的文件搬回原位 —— 否则磁盘在 .trash、索引还指旧路径（幽灵文件）
+        db.exec('SAVEPOINT trash_item')
         const src = resolveInLib(libPath, row.rel_path)
         // 回收站内也用 uniqueName + relPathTaken：磁盘上看不到但索引里占着名的旧行同样会让位成 (1)
         const trashName = uniqueName(trashDir, row.name, (n) => relPathTaken(db, toRel('.trash', n), row.id))
@@ -618,18 +624,36 @@ export function trashAssets(ids: number[]): {
           dirReady = true
         }
         const missing = existsSync(src) ? 0 : 1
-        if (!missing) moveFileSync(src, join(trashDir, trashName))
+        if (!missing) {
+          const dst = join(trashDir, trashName)
+          moveFileSync(src, dst)
+          movedFrom = src
+          movedTo = dst
+        }
         // 标签先摘下、id 清单存进 trash_tags：与既有约定一致（摘空的标签自动删除，侧栏不留 0 计数行），
         // 还原时再按清单把仍存在的标签挂回去
         const tagIds = (tagOf.all(row.id) as Array<{ tag_id: number }>).map((r) => r.tag_id)
-        if (tagIds.length) {
-          delTags.run(row.id)
-          affectedTagIds.push(...tagIds)
-        }
+        if (tagIds.length) delTags.run(row.id)
         upd.run(now, toRel('.trash', trashName), missing, tagIds.length ? JSON.stringify(tagIds) : null, row.id)
+        db.exec('RELEASE trash_item')
+        if (tagIds.length) affectedTagIds.push(...tagIds)
         trashed++
       } catch (e) {
-        failed.push({ id: row.id, name: row.name, error: errMsg(e) })
+        try {
+          db.exec('ROLLBACK TO trash_item')
+          db.exec('RELEASE trash_item')
+        } catch {
+          /* 回滚标记失败：外层事务仍会在最后统一收口 */
+        }
+        let note = ''
+        if (movedFrom && movedTo && existsSync(movedTo)) {
+          try {
+            moveFileSync(movedTo, movedFrom)
+          } catch (re) {
+            note = `；文件已移入回收站但未能移回原位置：${errMsg(re)}`
+          }
+        }
+        failed.push({ id: row.id, name: row.name, error: errMsg(e) + note })
       }
     }
     db.exec('COMMIT')
@@ -669,15 +693,23 @@ export function restoreAssets(ids: number[]): { restored: number; failed: BulkFa
   db.exec('BEGIN')
   try {
     for (const row of rows) {
+      let movedFrom: string | null = null
+      let movedTo: string | null = null
       try {
-        const src = resolveInLib(libPath, row.rel_path)
+        // 单项原子性（同 trashAssets）：文件搬出成功但 DB 写/标签恢复失败 → 回滚索引并把文件搬回 .trash
+        db.exec('SAVEPOINT restore_item')
+        // 回收站行：rel_path 是 `.trash/<name>`，只有这里显式放行
+        const src = resolveInLib(libPath, row.rel_path, { allowTrash: true })
         if (!existsSync(src)) throw new Error('ERR_TRASH_FILE_MISSING')
         const folder = findFolder.get(row.folder_id) as { id: number; path: string } | undefined
         const target = folder ?? mkdirRel('未分类')
         const dirAbs = resolveInLib(libPath, target.path)
         mkdirSync(dirAbs, { recursive: true })
         const name = uniqueName(dirAbs, row.name, (n) => relPathTaken(db, toRel(target.path, n), row.id))
-        moveFileSync(src, join(dirAbs, name))
+        const dst = join(dirAbs, name)
+        moveFileSync(src, dst)
+        movedFrom = src
+        movedTo = dst
         upd.run(name, toRel(target.path, name), target.id, row.id)
         // 还原标签：只恢复「此刻仍然存在」的标签（移入回收站时归零被自动删掉的标签无法复活）
         if (row.trash_tags) {
@@ -693,9 +725,24 @@ export function restoreAssets(ids: number[]): { restored: number; failed: BulkFa
             }
           }
         }
+        db.exec('RELEASE restore_item')
         restored++
       } catch (e) {
-        failed.push({ id: row.id, name: row.name, error: errMsg(e) })
+        try {
+          db.exec('ROLLBACK TO restore_item')
+          db.exec('RELEASE restore_item')
+        } catch {
+          /* 回滚标记失败：外层事务仍会在最后统一收口 */
+        }
+        let note = ''
+        if (movedFrom && movedTo && existsSync(movedTo)) {
+          try {
+            moveFileSync(movedTo, movedFrom)
+          } catch (re) {
+            note = `；文件已移出回收站但未能移回 .trash：${errMsg(re)}`
+          }
+        }
+        failed.push({ id: row.id, name: row.name, error: errMsg(e) + note })
       }
     }
     db.exec('COMMIT')

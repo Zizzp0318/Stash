@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, shell, Tray, Menu, nativeImage, nativeTheme } from 'electron'
 import { spawn } from 'child_process'
-import { join, dirname } from 'path'
+import { join, dirname, resolve as resolvePath, relative, isAbsolute } from 'path'
 import { pathToFileURL } from 'url'
 import { existsSync, readFileSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, unlinkSync, appendFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -240,7 +240,7 @@ function forgetLibrary(target: string): { removed: boolean } {
 // ⚠️ 刻意**不开** `bypassCSP`：CSP（index.html）里已显式列出 `img-src ... stash:` / `media-src ... stash:`，
 // 够用；开了 bypassCSP 反而让 CSP 对 stash 资源整体失效（多一个无谓的豁免面）。
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'stash', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }
+  { scheme: 'stash', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }
 ])
 
 // ==================== GPU 进程起不来时的自救 ====================
@@ -804,29 +804,124 @@ function bootstrap(): void {
       .catch((e) => ({ ok: false, error: String((e as Error).message ?? e) }))
   }
 
+  /**
+   * IPC 调用方校验（安全 F-02）：只有「本应用自己的页面」能调 `window.stash.*`。
+   * 判据复用导航白名单 `isAllowedInternalNavigation`（dev = 同 origin + 同路径；打包 = 同 file 路径，
+   * 忽略 query/hash），比 `senderFrame.url.startsWith(...)` 严 —— 后者能被 host 前缀欺骗。
+   */
+  function isTrustedIpcSender(e: { senderFrame?: Electron.WebFrameMain | null } | null | undefined): boolean {
+    try {
+      const f = e?.senderFrame
+      return !!f && isAllowedInternalNavigation(f.url)
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 危险 IPC 的「路径白名单」：只接受由**用户手势 / 主进程自身**产生的绝对路径。
+   * 来源：
+   *   · `dialog:pick-folder` / `dialog:pick-files` 选出来的路径；
+   *   · 拖入文件经 preload `webUtils.getPathForFile` 后 `sendSync('path:register')` 注册的路径；
+   *   · `clipboard:read-files` 读出来的路径（粘贴用的系统剪贴板内容）。
+   * 用途：`import:files` / `import:folder` / `library:create` / `library:open` / `asset:paste` /
+   *       `clipboard:write-files` —— 被注入的渲染层不能再随手传任意路径。
+   * 这是纵深防御，不是权限边界（单机单用户）；上限 500 条按插入序淘汰，防长期运行时无限增长。
+   */
+  const allowedPathKeys = new Set<string>()
+  const MAX_ALLOWED_PATHS = 500
+  function pathKey(p: string): string {
+    const abs = resolvePath(p).replace(/[\\/]+$/, '')
+    return process.platform === 'win32' ? abs.toLowerCase() : abs
+  }
+  function allowPath(p: unknown): boolean {
+    if (typeof p !== 'string' || !p || !isAbsolute(p)) return false
+    if (allowedPathKeys.size >= MAX_ALLOWED_PATHS) {
+      const oldest = allowedPathKeys.values().next().value
+      if (typeof oldest === 'string') allowedPathKeys.delete(oldest)
+    }
+    allowedPathKeys.add(pathKey(p))
+    return true
+  }
+  function isAllowedPath(p: unknown): boolean {
+    return typeof p === 'string' && !!p && isAbsolute(p) && allowedPathKeys.has(pathKey(p))
+  }
+  /** 路径是否在当前库内（用于剪贴板复制/粘贴的库内文件） */
+  function isInsideCurrentLibrary(p: unknown): boolean {
+    if (typeof p !== 'string' || !p || !isAbsolute(p)) return false
+    const lib = librarySvc.getLibrary()
+    if (!lib) return false
+    const rel = relative(lib.path, resolvePath(p))
+    return !!rel && !rel.startsWith('..') && !isAbsolute(rel)
+  }
+  /**
+   * 冒烟豁免：冒烟套件从渲染层直接传临时夹具路径（不是用户手势产出），
+   * 只有 `--smoke-*` 运行才会命中；正常启动永远是 false。
+   */
+  const skipPathAllowlist = (): boolean => isSmokeRun
+  function assertAllowedPaths(paths: unknown, allowLibraryFiles = false): string[] {
+    if (skipPathAllowlist()) return Array.isArray(paths) ? (paths as string[]) : []
+    if (!Array.isArray(paths) || !paths.length) throw new Error('ERR_FORBIDDEN')
+    for (const p of paths) {
+      if (!isAllowedPath(p) && !(allowLibraryFiles && isInsideCurrentLibrary(p))) throw new Error('ERR_FORBIDDEN')
+    }
+    return paths as string[]
+  }
+
+  /** 带调用方校验的 IPC 注册（替代裸 `ipcMain.handle/on`；`registerIpc` 内一律走这两个） */
+  function handleIpc(channel: string, listener: Parameters<typeof ipcMain.handle>[1]): void {
+    ipcMain.handle(channel, (e, ...args) => {
+      if (!isTrustedIpcSender(e)) throw new Error('ERR_FORBIDDEN')
+      return listener(e, ...args)
+    })
+  }
+  function onIpc(channel: string, listener: Parameters<typeof ipcMain.on>[1]): void {
+    ipcMain.on(channel, (e, ...args) => {
+      if (!isTrustedIpcSender(e)) return
+      listener(e, ...args)
+    })
+  }
+
   function registerIpc(): void {
+    // webUtils.getPathForFile 产出的拖入路径：preload 用 sendSync 同步注册，
+    // 保证紧随其后的 import:files 一定已在白名单内（不用 send 是怕消息乱序）
+    ipcMain.on('path:register', (e, p) => {
+      if (isTrustedIpcSender(e)) allowPath(p)
+      e.returnValue = true
+    })
     // 窗口控制
-    ipcMain.on('win:minimize', () => win.minimize())
-    ipcMain.on('win:toggle-maximize', () => (win.isMaximized() ? win.unmaximize() : win.maximize()))
-    ipcMain.on('win:close', () => win.close())
-    ipcMain.handle('win:is-maximized', () => win.isMaximized())
+    onIpc('win:minimize', () => win.minimize())
+    onIpc('win:toggle-maximize', () => (win.isMaximized() ? win.unmaximize() : win.maximize()))
+    onIpc('win:close', () => win.close())
+    handleIpc('win:is-maximized', () => win.isMaximized())
 
     // 库
-    ipcMain.handle('library:create', (_e, args) => wrap(() => librarySvc.createLibrary(args)))
-    // 移除库：只删软件里的记录，磁盘不动。收口入口见上面的 `forgetLibrary()`。
-    ipcMain.handle('library:forget', (_e, target: string) => wrap(() => forgetLibrary(target)))
-    ipcMain.handle('library:open', (_e, target) =>
+    handleIpc('library:create', (_e, args) =>
       wrap(() => {
+        const a = (args ?? {}) as { parentDir?: unknown }
+        if (!skipPathAllowlist() && !isAllowedPath(a.parentDir)) throw new Error('ERR_FORBIDDEN')
+        return librarySvc.createLibrary(args)
+      })
+    )
+    // 移除库：只删软件里的记录，磁盘不动。收口入口见上面的 `forgetLibrary()`。
+    handleIpc('library:forget', (_e, target: string) => wrap(() => forgetLibrary(target)))
+    handleIpc('library:open', (_e, target) =>
+      wrap(() => {
+        if (!skipPathAllowlist()) {
+          const t = typeof target === 'string' ? target : ''
+          const inRecent = !!t && configSvc.listRecentLibraries().some((p) => pathKey(p) === pathKey(t))
+          if (!isAllowedPath(t) && !inRecent) throw new Error('ERR_FORBIDDEN')
+        }
         const info = librarySvc.openLibrary(target)
         watchLibrary(info.path, librarySvc.getDatabase())
         return info
       })
     )
-    ipcMain.handle('library:list', () => wrap(() => librarySvc.listLibraries()))
+    handleIpc('library:list', () => wrap(() => librarySvc.listLibraries()))
     // 库占用空间（素材 + 缩略图缓存）：侧栏「占用空间」那一行
-    ipcMain.handle('library:usage', () => wrap(() => healthSvc.libraryUsage()))
-    ipcMain.handle('library:info', () => wrap(() => librarySvc.getLibrary()))
-    ipcMain.handle('library:close', () =>
+    handleIpc('library:usage', () => wrap(() => healthSvc.libraryUsage()))
+    handleIpc('library:info', () => wrap(() => librarySvc.getLibrary()))
+    handleIpc('library:close', () =>
       wrap(() => {
         unwatchLibrary()
         librarySvc.closeCurrent()
@@ -835,27 +930,38 @@ function bootstrap(): void {
     )
 
     // 文件夹
-    ipcMain.handle('folder:mkdir', (_e, relPath) => wrap(() => librarySvc.mkdirRel(relPath)))
-    ipcMain.handle('folder:mkdir-child', (_e, { parentPath, name }) => wrap(() => librarySvc.mkdirChild(parentPath, name)))
-    ipcMain.handle('folder:rename', (_e, { id, name }) => wrap(() => librarySvc.renameFolder(id, name)))
+    handleIpc('folder:mkdir', (_e, relPath) => wrap(() => librarySvc.mkdirRel(relPath)))
+    handleIpc('folder:mkdir-child', (_e, { parentPath, name }) => wrap(() => librarySvc.mkdirChild(parentPath, name)))
+    handleIpc('folder:rename', (_e, { id, name }) => wrap(() => librarySvc.renameFolder(id, name)))
     // 移动整个文件夹（含子树）：物理目录与索引一起搬，`targetParentId === null` = 库根
-    ipcMain.handle('folder:move', (_e, { id, targetParentId }) =>
+    handleIpc('folder:move', (_e, { id, targetParentId }) =>
       wrap(() => librarySvc.moveFolder(id, targetParentId)))
-    ipcMain.handle('folder:delete', (_e, id) => wrap(() => librarySvc.deleteFolder(id)))
-    ipcMain.handle('folder:list', () => wrap(() => librarySvc.listFolders()))
+    handleIpc('folder:delete', (_e, id) => wrap(() => librarySvc.deleteFolder(id)))
+    handleIpc('folder:list', () => wrap(() => librarySvc.listFolders()))
     // 图标 / 颜色：只改索引里的显示字段，磁盘目录一个字节都不动
-    ipcMain.handle('folder:set-meta', (_e, { id, patch }) => wrap(() => librarySvc.setFolderMeta(id, patch ?? {})))
+    handleIpc('folder:set-meta', (_e, { id, patch }) => wrap(() => librarySvc.setFolderMeta(id, patch ?? {})))
 
     // 导入
-    ipcMain.handle('import:files', (_e, args) => wrap(() => importerSvc.importFiles(args)))
+    handleIpc('import:files', (_e, args) =>
+      wrap(() => {
+        const paths = assertAllowedPaths((args ?? {}).paths)
+        return importerSvc.importFiles({ ...(args ?? {}), paths })
+      })
+    )
     // 导入整个文件夹：按磁盘目录层级在库里建对应子文件夹
-    ipcMain.handle('import:folder', (_e, args) => wrap(() => importerSvc.importFolder(args)))
+    handleIpc('import:folder', (_e, args) =>
+      wrap(() => {
+        const rootPath = (args ?? {}).rootPath
+        if (!skipPathAllowlist() && !isAllowedPath(rootPath)) throw new Error('ERR_FORBIDDEN')
+        return importerSvc.importFolder(args)
+      })
+    )
 
     // 缩略图
-    ipcMain.handle('thumb:ensure', (_e, { assetId, size }) =>
+    handleIpc('thumb:ensure', (_e, { assetId, size }) =>
       wrap(() => ensureThumb(assetId, size in SIZES ? size : 'grid'))
     )
-    ipcMain.handle('thumb:ensure-batch', (_e, { ids, size }) =>
+    handleIpc('thumb:ensure-batch', (_e, { ids, size }) =>
       wrap(() => {
         const s: ThumbSize = size in SIZES ? size : 'grid'
         const rows = librarySvc.getDatabase()
@@ -874,7 +980,7 @@ function bootstrap(): void {
     //   这批跑完若还有欠账，隔 `BACKFILL_NEXT_DELAY_MS` 自动续下一批 —— 界面始终有其余并发位留给交互。
     //   终止条件：没有欠账（`queued === 0`）；生成失败过的素材会被 `failedThumbs` 拉黑，
     //   所以不会出现「一张坏图让续批永不停止」。
-    ipcMain.handle('thumb:backfill', (_e, { size, limit } = {}) =>
+    handleIpc('thumb:backfill', (_e, { size, limit } = {}) =>
       wrap(() => {
         cancelPendingBackfill() // 用户主动触发的这一轮优先，别和续批排在一起
         return runBackfill(size in SIZES ? (size as ThumbSize) : 'grid', limit)
@@ -888,26 +994,26 @@ function bootstrap(): void {
      * 而是**事件循环有没有被排队**。回填、watcher 扫描、全表计数都跑在主进程，
      * 这些活一多，ping 的往返延迟就会从个位数飙到几百毫秒，正好等于用户点击的体感。
      */
-    ipcMain.handle('sys:ping', async () => {
+    handleIpc('sys:ping', async () => {
       if (smokePingDelayMs > 0) await new Promise((r) => setTimeout(r, smokePingDelayMs))
       return Date.now()
     })
     // 冒烟专用：注入 ping 延迟（生产不注册，渲染层也没有对应入口）
     if (isSmokeRun) {
-      ipcMain.handle('sys:__test-ping-delay', (_e, ms: number) => {
+      handleIpc('sys:__test-ping-delay', (_e, ms: number) => {
         smokePingDelayMs = Math.max(0, Number(ms) || 0)
         return smokePingDelayMs
       })
     }
     /** 缩略图队列水位：骨架副标题用它说「还剩 N 张」，让等待有解释 */
-    ipcMain.handle('thumb:pump', () => wrap(() => thumbPumpState()))
+    handleIpc('thumb:pump', () => wrap(() => thumbPumpState()))
 
     // 素材与标签
-    ipcMain.handle('asset:list', (_e, q) => wrap(() => assetsSvc.listAssets(q ?? {})))
-    ipcMain.handle('asset:counts', () => wrap(() => assetsSvc.counts()))
-    ipcMain.handle('asset:get', (_e, id) => wrap(() => assetsSvc.getAsset(id)))
-    ipcMain.handle('asset:update', (_e, { id, patch }) => wrap(() => assetsSvc.updateAsset(id, patch)))
-    ipcMain.handle('asset:bulk-update', (_e, { ids, patch }) => wrap(() => assetsSvc.bulkUpdate(ids, patch)))
+    handleIpc('asset:list', (_e, q) => wrap(() => assetsSvc.listAssets(q ?? {})))
+    handleIpc('asset:counts', () => wrap(() => assetsSvc.counts()))
+    handleIpc('asset:get', (_e, id) => wrap(() => assetsSvc.getAsset(id)))
+    handleIpc('asset:update', (_e, { id, patch }) => wrap(() => assetsSvc.updateAsset(id, patch)))
+    handleIpc('asset:bulk-update', (_e, { ids, patch }) => wrap(() => assetsSvc.bulkUpdate(ids, patch)))
     /**
      * 移动素材前**先停一下后台泵**。
      *
@@ -941,17 +1047,17 @@ function bootstrap(): void {
       }
     }
 
-    ipcMain.handle('asset:move', (_e, { ids, folderId }) =>
+    handleIpc('asset:move', (_e, { ids, folderId }) =>
       wrap(() => withPumpsPaused(() => assetsSvc.moveAssets(ids, folderId))))
-    ipcMain.handle('asset:delete', (_e, { ids }) => wrap(() => assetsSvc.deleteAssets(ids)))
+    handleIpc('asset:delete', (_e, { ids }) => wrap(() => assetsSvc.deleteAssets(ids)))
     // 回收站：移入（软删除）/ 还原 / 清空
-    ipcMain.handle('asset:trash', (_e, { ids }) => wrap(() => assetsSvc.trashAssets(ids)))
-    ipcMain.handle('asset:restore', (_e, { ids }) => wrap(() => assetsSvc.restoreAssets(ids)))
-    ipcMain.handle('asset:empty-trash', () => wrap(() => assetsSvc.emptyTrash()))
+    handleIpc('asset:trash', (_e, { ids }) => wrap(() => assetsSvc.trashAssets(ids)))
+    handleIpc('asset:restore', (_e, { ids }) => wrap(() => assetsSvc.restoreAssets(ids)))
+    handleIpc('asset:empty-trash', () => wrap(() => assetsSvc.emptyTrash()))
     // 重复 / 相似图片检测：按当前范围（folderId=null 全库；数字=该文件夹整棵子树）
     // mode='hash' 走感知指纹；mode='cnn' 额外补算 imagededup CNN 特征（组件按需下载）
     // 进度经 similar:progress 推给发起窗口；结果只在渲染层会话内保存
-    ipcMain.handle('similar:scan', (e, { folderId, mode, colorVeto, structDiff } = {}) =>
+    handleIpc('similar:scan', (e, { folderId, mode, colorVeto, structDiff } = {}) =>
       wrap(() => {
         const fid = typeof folderId === 'number' && Number.isInteger(folderId) ? folderId : null
         const m = mode === 'cnn' ? 'cnn' : mode === 'struct' ? 'struct' : 'hash'
@@ -971,15 +1077,15 @@ function bootstrap(): void {
       })
     )
     // AI 特征组件状态 / 安装（按需下载 zip → 校验 → 解压到 userData/similar-worker）
-    ipcMain.handle('similar:worker-status', () => wrap(() => similarCnnSvc.workerStatus()))
-    ipcMain.handle('similar:worker-install', (e) =>
+    handleIpc('similar:worker-status', () => wrap(() => similarCnnSvc.workerStatus()))
+    handleIpc('similar:worker-install', (e) =>
       wrap(() =>
         similarCnnSvc.installWorker((p) => {
           if (!e.sender.isDestroyed()) e.sender.send('similar:worker-progress', p)
         })
       )
     )
-    ipcMain.handle('similar:worker-install-file', (e) =>
+    handleIpc('similar:worker-install-file', (e) =>
       wrap(async () => {
         const r = await dialog.showOpenDialog(win, {
           title: '选择 AI 检测组件压缩包',
@@ -993,16 +1099,16 @@ function bootstrap(): void {
         })
       })
     )
-    ipcMain.handle('asset:rename', (_e, { id, name }) => wrap(() => assetsSvc.renameAsset(id, name)))
+    handleIpc('asset:rename', (_e, { id, name }) => wrap(() => assetsSvc.renameAsset(id, name)))
     /** 库内复制：在目标文件夹生成一份保留评分/喜欢/备注/标签的副本 */
-    ipcMain.handle('asset:copy', (_e, { ids, folderId }) => wrap(() => assetsSvc.copyAssets(ids ?? [], folderId ?? null)))
+    handleIpc('asset:copy', (_e, { ids, folderId }) => wrap(() => assetsSvc.copyAssets(ids ?? [], folderId ?? null)))
     /**
      * 导出素材到用户选的目录（右键「导出到…」，支持框选批量）。
      *
      * 目录选择必须在主进程做（渲染层拿不到系统对话框）。取消选择时 `data` 为 `null` ——
      * 渲染层据此**不弹提示**：用户主动取消，不该被通知一次“导出 0 个”。
      */
-    ipcMain.handle('asset:export', (_e, { ids }) =>
+    handleIpc('asset:export', (_e, { ids }) =>
       wrap(async () => {
         const r = await dialog.showOpenDialog(win, {
           title: '导出到…',
@@ -1016,37 +1122,42 @@ function bootstrap(): void {
       })
     )
     /** 粘贴剪贴板里的文件：库内的生成副本，库外的走导入管线（分流在服务层） */
-    ipcMain.handle('asset:paste', (_e, { paths, folderId }) => wrap(() => assetsSvc.pastePaths(paths ?? [], folderId ?? null)))
-    ipcMain.handle('asset:setTags', (_e, { id, tagIds }) => wrap(() => assetsSvc.setTags(id, tagIds)))
+    handleIpc('asset:paste', (_e, { paths, folderId }) =>
+      wrap(() => {
+        const list = assertAllowedPaths(paths ?? [], true)
+        return assetsSvc.pastePaths(list, folderId ?? null)
+      })
+    )
+    handleIpc('asset:setTags', (_e, { id, tagIds }) => wrap(() => assetsSvc.setTags(id, tagIds)))
     // 批量打标浮层的三态分布：一条 GROUP BY 算完，别让渲染层对每个选中项各发一次 asset:get
-    ipcMain.handle('asset:tag-counts', (_e, ids) =>
+    handleIpc('asset:tag-counts', (_e, ids) =>
       wrap(() => assetsSvc.tagCountsFor((ids ?? []) as number[]))
     )
     // 批量打标：**增量**语义（attach = 追加，绝不覆盖素材已有的其他标签），
     // 与上面 setTags 的「单素材整体替换」刻意分开 —— 复用 setTags 会把每张素材原有的标签抹掉
-    ipcMain.handle('asset:bulk-tags', (_e, { ids, tagIds, mode }) =>
+    handleIpc('asset:bulk-tags', (_e, { ids, tagIds, mode }) =>
       wrap(() => assetsSvc.bulkUpdateTags((ids ?? []) as number[], (tagIds ?? []) as number[], mode))
     )
 
     // 放大预览：先问「这张该怎么给」（原文件直出 / 要派生 / 不支持），需要派生时再显式发起生成。
     // 生成是长任务，IPC 不等它 —— 进度与结果走 preview:progress / preview:done 事件。
-    ipcMain.handle('preview:info', (_e, { id }) => wrap(() => previewSvc.previewInfo(id)))
-    ipcMain.handle('preview:ensure', (_e, { id }) => wrap(() => previewSvc.ensureDerived(id)))
+    handleIpc('preview:info', (_e, { id }) => wrap(() => previewSvc.previewInfo(id)))
+    handleIpc('preview:ensure', (_e, { id }) => wrap(() => previewSvc.ensureDerived(id)))
 
     // 文本素材的读写。走 IPC 而不是协议：需要编码兜底、大小上限、mtime 冲突检测，
     // 以及「能不能编辑」这类元信息 —— 这些都不是「给一段字节」能表达的。
-    ipcMain.handle('asset:text', (_e, { id }) => wrap(() => previewSvc.readText(id)))
-    ipcMain.handle('asset:writeText', (_e, { id, text, baseMtime }) =>
+    handleIpc('asset:text', (_e, { id }) => wrap(() => previewSvc.readText(id)))
+    handleIpc('asset:writeText', (_e, { id, text, baseMtime }) =>
       wrap(() => previewSvc.writeText(id, text, baseMtime)))
 
     // 交给系统：浏览器真解不了的格式（avi 等）的兜底出口，以及「在文件夹中显示」
-    ipcMain.handle('shell:open', (_e, { id }) => wrap(() => assetsSvc.openAsset(id)))
-    ipcMain.handle('shell:reveal', (_e, { id }) => wrap(() => assetsSvc.revealAsset(id)))
+    handleIpc('shell:open', (_e, { id }) => wrap(() => assetsSvc.openAsset(id)))
+    handleIpc('shell:reveal', (_e, { id }) => wrap(() => assetsSvc.revealAsset(id)))
 
     // 用**系统默认浏览器**打开外部链接（关于页的 GitHub 图标 / 「去下载」）。
     // ⚠️ `openExternal` 是危险能力：白名单必须判在**主进程**（`isAllowedExternalUrl`），
     // 渲染层的任何 URL 都不许直接透传 —— 渲染层被 XSS 时，透传等于任意协议拉起。
-    ipcMain.handle('shell:open-external', (_e, url) =>
+    handleIpc('shell:open-external', (_e, url) =>
       wrap(async () => {
         const target = String(url ?? '')
         if (!updateSvc.isAllowedExternalUrl(target)) throw new Error('ERR_URL_NOT_ALLOWED')
@@ -1057,7 +1168,7 @@ function bootstrap(): void {
 
     // 检查更新：只查询最新 tag，**不下载、不安装、不自动更新**（纯提示）。
     // 当前版本号在 handler 层取 —— `update.ts` 是纯函数模块，冒烟要能直接 import（不许依赖 app 单例）。
-    ipcMain.handle('update:check', () =>
+    handleIpc('update:check', () =>
       wrap(async () => {
         const current = app.getVersion()
         const r = await updateSvc.checkLatest()
@@ -1073,24 +1184,42 @@ function bootstrap(): void {
       })
     )
 
-    ipcMain.handle('tag:list', () => wrap(() => assetsSvc.listTags()))
-    ipcMain.handle('tag:create', (_e, args) => wrap(() => assetsSvc.createTag(args)))
-    ipcMain.handle('tag:rename', (_e, { id, name }) => wrap(() => assetsSvc.renameTag(id, name)))
+    handleIpc('tag:list', () => wrap(() => assetsSvc.listTags()))
+    handleIpc('tag:create', (_e, args) => wrap(() => assetsSvc.createTag(args)))
+    handleIpc('tag:rename', (_e, { id, name }) => wrap(() => assetsSvc.renameTag(id, name)))
     // 改标签颜色：只动配色（名字与素材关联都不动），换色后侧栏/详情页的色点一起跟着变
-    ipcMain.handle('tag:set-color', (_e, { id, color }) => wrap(() => assetsSvc.setTagColor(id, color)))
-    ipcMain.handle('tag:delete', (_e, { id }) => wrap(() => assetsSvc.deleteTag(id)))
+    handleIpc('tag:set-color', (_e, { id, color }) => wrap(() => assetsSvc.setTagColor(id, color)))
+    handleIpc('tag:delete', (_e, { id }) => wrap(() => assetsSvc.deleteTag(id)))
 
     // 系统剪贴板：读/写「文件列表」（复制源文件 / 粘贴外部文件）与纯文本
-    ipcMain.handle('clipboard:write-files', (_e, paths) => wrap(() => clipboardSvc.writeFiles(paths ?? [])))
-    ipcMain.handle('clipboard:read-files', () => wrap(() => clipboardSvc.readFiles()))
-    ipcMain.handle('clipboard:write-text', (_e, text) => wrap(() => clipboardSvc.writeText(String(text ?? ''))))
+    handleIpc('clipboard:write-files', (_e, paths) =>
+      wrap(() => {
+        const list = assertAllowedPaths(paths ?? [], true)
+        // 库内文件才允许写进系统剪贴板（避免被注入后把任意本地文件塞进剪贴板）
+        if (!skipPathAllowlist()) {
+          for (const p of list) {
+            if (!isInsideCurrentLibrary(p)) throw new Error('ERR_FORBIDDEN')
+          }
+        }
+        return clipboardSvc.writeFiles(list)
+      })
+    )
+    handleIpc('clipboard:read-files', () =>
+      wrap(async () => {
+        const paths = await clipboardSvc.readFiles()
+        // 剪贴板里的路径登记进白名单，供紧随其后的 asset:paste 使用
+        for (const p of paths) allowPath(p)
+        return paths
+      })
+    )
+    handleIpc('clipboard:write-text', (_e, text) => wrap(() => clipboardSvc.writeText(String(text ?? ''))))
 
     // 全局偏好（跨库一份，存在 userData/config.json）。
     // 改完向所有窗口广播：偏好是全局状态，别的窗口也得跟着变（现在只有一个窗口，
     // 但「谁改了谁广播」这条不能省 —— 否则以后加第二个窗口就是静默不一致）。
-    ipcMain.handle('settings:get', () => wrap(() => configSvc.getSettings()))
-    ipcMain.handle('settings:choices', () => wrap(() => configSvc.settingsChoices()))
-    ipcMain.handle('settings:patch', (_e, patch) =>
+    handleIpc('settings:get', () => wrap(() => configSvc.getSettings()))
+    handleIpc('settings:choices', () => wrap(() => configSvc.settingsChoices()))
+    handleIpc('settings:patch', (_e, patch) =>
       wrap(() => {
         const next = configSvc.patchSettings((patch ?? {}) as Partial<configSvc.Settings>)
         for (const w of BrowserWindow.getAllWindows()) w.webContents.send('settings:changed', next)
@@ -1099,8 +1228,8 @@ function bootstrap(): void {
     )
 
     // 缓存占用与清理（缩略图 / 派生预览分开算、分开清）
-    ipcMain.handle('cache:stats', () => wrap(() => cacheSvc.cacheStatsAsync()))
-    ipcMain.handle('cache:clear', (_e, { kind }) =>
+    handleIpc('cache:stats', () => wrap(() => cacheSvc.cacheStatsAsync()))
+    handleIpc('cache:clear', (_e, { kind }) =>
       wrap(() => {
         const k = kind === 'derived' || kind === 'thumbs' || kind === 'all' ? kind : 'thumbs'
         const r = cacheSvc.clearCache(k)
@@ -1117,7 +1246,7 @@ function bootstrap(): void {
       })
     )
     // 在资源管理器里打开 .thumbs（清理前想自己看一眼时用）
-    ipcMain.handle('cache:reveal', () =>
+    handleIpc('cache:reveal', () =>
       wrap(async () => {
         const lib = librarySvc.getLibrary()
         if (!lib) throw new Error('ERR_NO_LIBRARY')
@@ -1130,25 +1259,25 @@ function bootstrap(): void {
 
     // 按需压缩：把选中的图转成 JPG/WebP 并**原地替换**（不可逆，UI 侧已二次确认）。
     // 选项档位复用现成的 settings:choices（那边已经统一下发 compressQuality / compressMaxEdge）
-    ipcMain.handle('compress:run', (_e, { ids, opts }) =>
+    handleIpc('compress:run', (_e, { ids, opts }) =>
       wrap(() => compressSvc.compressAssets((ids ?? []) as number[], (opts ?? {}) as compressSvc.CompressOptions))
     )
 
     // 生成参数：手动补扫
-    ipcMain.handle('meta:backfill', () => wrap(() => genmetaSvc.backfillMeta()))
+    handleIpc('meta:backfill', () => wrap(() => genmetaSvc.backfillMeta()))
     // 重扫：清「已扫过」位后全库重来。状态位一旦置位 backfill 就不会再碰这张图，
     // 所以解析器升级后**必须**有这么一个显式入口，否则存量素材永远拿不到新解析结果
-    ipcMain.handle('meta:rescan', () => wrap(() => genmetaSvc.rescanAllMeta()))
+    handleIpc('meta:rescan', () => wrap(() => genmetaSvc.rescanAllMeta()))
     // 来源标识的中文名由主进程给：渲染层再抄一张表迟早和上面分叉
-    ipcMain.handle('meta:labels', () => wrap(() => genmetaSvc.AI_SOURCE_LABELS))
+    handleIpc('meta:labels', () => wrap(() => genmetaSvc.AI_SOURCE_LABELS))
 
     // 库体检：找「索引还在、文件没了」的失效素材
-    ipcMain.handle('health:stats', () => wrap(() => healthSvc.libraryStats()))
-    ipcMain.handle('health:scan', () => wrap(() => healthSvc.scanMissing()))
-    ipcMain.handle('health:clean', () => wrap(() => healthSvc.cleanMissing()))
+    handleIpc('health:stats', () => wrap(() => healthSvc.libraryStats()))
+    handleIpc('health:scan', () => wrap(() => healthSvc.scanMissing()))
+    handleIpc('health:clean', () => wrap(() => healthSvc.cleanMissing()))
 
     // 在资源管理器里打开**库目录**（不是 .thumbs）
-    ipcMain.handle('library:reveal', () =>
+    handleIpc('library:reveal', () =>
       wrap(async () => {
         const lib = librarySvc.getLibrary()
         if (!lib) throw new Error('ERR_NO_LIBRARY')
@@ -1158,7 +1287,7 @@ function bootstrap(): void {
     )
 
     // 关于页要用的运行环境信息 + 打开配置目录
-    ipcMain.handle('app:info', () =>
+    handleIpc('app:info', () =>
       wrap(() => ({
         version: app.getVersion(),
         electron: process.versions.electron,
@@ -1169,7 +1298,7 @@ function bootstrap(): void {
         portable: portableDir !== null
       }))
     )
-    ipcMain.handle('app:open-user-data', () =>
+    handleIpc('app:open-user-data', () =>
       wrap(async () => {
         const err = await shell.openPath(app.getPath('userData'))
         return { opened: !err, error: err || null }
@@ -1213,23 +1342,25 @@ function bootstrap(): void {
      *  - 其余（新建库 / 打开库）：**不**带默认路径 —— 选库和选导入目录是两件事，
      *    让「新建库」也从上次导入的地方开始会很怪。
      */
-    ipcMain.handle('dialog:pick-folder', async (_e, purpose?: 'import' | 'library') => {
+    handleIpc('dialog:pick-folder', async (_e, purpose?: 'import' | 'library') => {
       const start = purpose === 'import' ? importStartDir() : undefined
       const r = await dialog.showOpenDialog(win, {
         properties: ['openDirectory', 'createDirectory'],
         ...(start ? { defaultPath: start } : {})
       })
       const picked = r.canceled ? null : r.filePaths[0]
+      if (picked) allowPath(picked)
       if (picked && purpose === 'import') rememberImportDir(picked)
       return picked
     })
-    ipcMain.handle('dialog:pick-files', async () => {
+    handleIpc('dialog:pick-files', async () => {
       const start = importStartDir()
       const r = await dialog.showOpenDialog(win, {
         properties: ['openFile', 'multiSelections'],
         ...(start ? { defaultPath: start } : {})
       })
       if (r.canceled || !r.filePaths.length) return []
+      for (const p of r.filePaths) allowPath(p)
       rememberImportDir(r.filePaths[0])
       return r.filePaths
     })
@@ -1270,6 +1401,8 @@ function bootstrap(): void {
           headers: {
             'content-type': 'image/webp',
             'content-length': String(buf.byteLength),
+            // 对比模式的 Canvas 差异热力图需要读取像素（跨源图片必须带 CORS 头）
+            'access-control-allow-origin': '*',
             // 缩略图可能因换库/重新生成而变更，禁用缓存，靠 URL 上的 ?v= 控制版本
             'cache-control': 'no-store'
           }
@@ -1409,6 +1542,21 @@ function bootstrap(): void {
     if (process.argv.includes('--smoke-similar-struct')) {
       win.webContents.once('did-finish-load', () => {
         void import('./services/smoke-similar-struct').then((m) => m.runSmokeSimilarStruct(win))
+      })
+    }
+
+    // 大图对比层冒烟：A/B 选择、四种对比模式（含 Canvas 差异热力图）、标记删除不误删
+    if (process.argv.includes('--smoke-similar-compare')) {
+      win.webContents.once('did-finish-load', () => {
+        void import('./services/smoke-similar-compare').then((m) => m.runSmokeSimilarCompare(win))
+      })
+    }
+
+    // 路径安全闸冒烟：resolveInLib 的库内别名（x/../.stash、x/../.thumbs）与 junction 拒绝；
+    // 回收站 .trash/<单段> 仅 allowTrash 放行；deleteAssets / writeText / deleteFolder 服务层拒绝
+    if (process.argv.includes('--smoke-path-guard')) {
+      win.webContents.once('did-finish-load', () => {
+        void import('./services/smoke-path-guard').then((m) => m.runSmokePathGuard(win))
       })
     }
 

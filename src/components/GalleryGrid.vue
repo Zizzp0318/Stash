@@ -1934,7 +1934,15 @@ function vsSnapshot(): StashVsDebug | null {
     monotonic,
     maxDiff: Math.abs(idx.total - expected),
     coverMiss,
-    view: view.value
+    view: view.value,
+    // 选中态走数据态：已提交选中 ∪ 当前框选实时命中（bandHits）；按**内容/列表顺序**（顶部在前）输出，
+    // 与视觉上的自上而下一致。不读 DOM 的 `.selected` 节点（虚拟窗口外节点已卸载）。
+    selIds: (() => {
+      const set = new Set<number>([...assets.selectedIds, ...bandHits.value])
+      const ordered = assets.items.filter((it) => set.has(it.id)).map((it) => it.id)
+      for (const id of set) if (!ordered.includes(id)) ordered.push(id)
+      return ordered
+    })()
   }
 }
 
@@ -2322,7 +2330,8 @@ function uninstallVsDebug(): void {
       它是 `.grid-wrap` 的**兄弟节点**（不能放进去）—— 放进去就跟着内容一起滚走了。
       瀑布视图和列表视图共用同一个滚动容器，所以这一个按钮同时覆盖两种视图。
     -->
-    <Transition name="raise">
+    <!-- :duration 显式兜底 160ms（= .toTop 过渡时长）：后台/遮挡窗口不推进过渡时也能正常卸载 -->
+    <Transition name="toTop" :duration="160">
       <button
         v-if="scrolledDown"
         class="to-top"

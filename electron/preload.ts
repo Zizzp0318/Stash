@@ -185,8 +185,21 @@ contextBridge.exposeInMainWorld('stash', {
    * 拖拽进来的 File 对象 → 磁盘绝对路径。
    * Electron 32 起已移除 `File.path`，必须走 `webUtils.getPathForFile`，
    * 且要在 drop 事件里**同步**调用（事件结束后 File 就失效了）。
+   *
+   * 同时用 `sendSync` 把路径登记进主进程白名单（安全 F-02 的 import:files 路径校验）：
+   * 同步往返保证紧随其后的 `import.files(...)` 一定已经拿到白名单条目（异步 send 有乱序风险）。
    */
-  pathForFile: (file: File) => webUtils.getPathForFile(file),
+  pathForFile: (file: File) => {
+    const p = webUtils.getPathForFile(file)
+    if (p) {
+      try {
+        ipcRenderer.sendSync('path:register', p)
+      } catch {
+        /* 主进程未就绪/通道异常：退回返回路径本身，由后续 IPC 的 ERR_FORBIDDEN 兜底 */
+      }
+    }
+    return p
+  },
   tag: {
     list: () => ipcRenderer.invoke('tag:list'),
     create: (args: { name: string; color?: string }) => ipcRenderer.invoke('tag:create', args),
