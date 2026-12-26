@@ -290,6 +290,14 @@ Windows **本地**素材管理软件 —— 自包含素材库 + 归档整理 + 
 
 > ⚠️ 两个包都**未做代码签名**，首次运行会被 Windows SmartScreen 拦一下 —— 点「更多信息」→「仍要运行」。
 
+### 本版重点（v0.4.0）
+
+- **新增**：**大图对比层**（并排同步缩放 / 滑动分屏 / 叠加洋葱皮 / 差异热力图、A/B 交换、元信息对比；保留/删除只做标记，真正删除仍统一走回收站）与 **忽略误报标记**（只标记不删除、不隐藏、重扫保留）
+- **安全加固**：升级 \`sharp\` / \`markdown-it\`（修 librsvg 高危公告与 ReDoS）；生产 CSP 收紧为 \`script-src 'self' / connect-src 'self'\`（内联脚本与骨架样式改为本地外部文件）；全部 IPC 加调用方同源校验；导入 / 建库 / 开库 / 粘贴 / 剪贴板加路径白名单；库内路径拒绝 \`.stash\` / \`.thumbs\` 等保留目录别名与符号链接 / junction
+- **性能与稳定**：相似扫描改为异步分片让位（1 万张实测总耗时降约 25%，主进程最长阻塞从整段数秒降到 ~165ms）；库体检磁盘 stat 异步分批；回收站移入 / 还原单项原子补偿；窗口后台时批量条 / 骨架不再滞留
+- **修复**：回顶浮标与批量条不再重叠；「已忽略 N」只恢复当前结果集；已忽略组大图对比只读；待处理角标排除已忽略组
+- **测试**：新增 \`--smoke-path-guard\`（9 项）；\`--smoke-similar-compare\` 增补 3 项；此前 3 个红灯冒烟（edit / vscroll / boot）全部转绿
+
 ### 功能概览
 
 **库是自包含的** —— 一个库 = 素材文件 + \`.stash\`（SQLite 索引）+ \`.thumbs\`（缩略图缓存），三者都在库目录里。
@@ -339,11 +347,13 @@ InvokeAI / NovelAI / Midjourney**，并识别 C2PA 与国内 AIGC 标识。
 
 ### 验证情况
 
-打包产物跑过完整自检：用发行包里的 \`Stash.exe\` 实测 \`--smoke-similar\` 全绿（覆盖按范围补算指纹与进度、
-精确/近似分组、文件夹子树范围、弹窗交互、移入回收站与撤销还原），另有 \`--smoke-similar-cnn\` 验证 AI 特征组件
-（imagededup MobileNetV3 特征入库/缓存、余弦分组、颜色否决开关、模式切换 UI；无组件时校验安装引导）；\`--smoke-preview\`、\`--smoke-m2\`、\`--smoke-m4\`、
-\`--smoke-search\`、\`--smoke-folder\`、\`--smoke-welcome\`、\`--smoke-tag\`、\`--smoke-compress\`、
-\`--smoke-meta\` 回归套件在源码构建下均通过 —— 等于把「原生依赖在 asar 里解包对不对」也实测了一遍。
+打包产物跑过完整自检：用发行包里的 \`Stash.exe\` 实测 \`--smoke-path-guard\`（路径安全闸 9 项）、
+\`--smoke-welcome\`（欢迎页 / 窗口控制 / 库版本检查）、\`--smoke-similar-compare\`（大图对比 4 模式 / 差异热力图 /
+忽略误报 / 清除作用域 / 待处理角标）、\`--smoke-m4\`（多选与批量操作 / 回收站往返 / 详情页）全绿且 \`jsErrors\` 为空；
+源码构建下完整回归套件（含 \`--smoke-similar\` / \`--smoke-similar-struct\` / \`--smoke-edit\` / \`--smoke-vscroll\` /
+\`--smoke-boot\` / \`--smoke-settings\` / \`--smoke-folder\` / \`--smoke-search\` / \`--smoke-tag\` / \`--smoke-preview\` /
+\`--smoke-meta\` / \`--smoke-watch\` / \`--smoke-usage\` 等）通过 —— 等于把「原生依赖在 asar 里解包对不对」也实测了一遍。
+\`--smoke-similar-cnn\` 在未安装 AI 组件时只校验安装引导（\`skipped:true\`）。
 
 ${changelogFor(TAG)}
 
