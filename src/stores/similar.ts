@@ -234,6 +234,7 @@ export const useSimilarStore = defineStore('similar', () => {
         if (!workerStatus.value) await refreshWorkerStatus()
         if (!workerStatus.value?.installed) {
           // 组件缺失：不进入扫描态，弹窗里显示安装引导
+          // ⚠️ 这里提前 return；inflight 的复位**不**写在这个 async 体内的 finally —— 见下方 finally 链
           scanned.value = false
           return
         }
@@ -247,15 +248,28 @@ export const useSimilarStore = defineStore('similar', () => {
         scanned.value = true
       } finally {
         scanning.value = false
-        inflight = null
-      }
-      if (wantRestart && open.value) {
-        wantRestart = false
-        clearResults()
-        void scan(true)
       }
     })()
     inflight = p
+    /*
+     * 收尾挂在**赋值 inflight 之后**的 finally 链上（不能写在上面 async 体的 finally 里）：
+     * 旧实现在「CNN 模式组件未安装」的提前 return 处跳过了 `inflight = null` ——
+     * 切库 reset() 后重开弹窗会再走一次这条提前 return，inflight 从此永远非空；
+     * 之后点「指纹检测 / 结构比对」全被 setMode 开头的 `if (inflight) return` 吞掉（按钮没反应）。
+     * 挂在外层保证任何出口（提前 return / 抛错 / 正常完成）都会复位，再处理「检测中切了范围」的续跑。
+     */
+    void p
+      .catch(() => {
+        /* 错误已写进 error；这里只防未处理拒绝 */
+      })
+      .finally(() => {
+        if (inflight === p) inflight = null
+        if (wantRestart && open.value) {
+          wantRestart = false
+          clearResults()
+          void scan(true)
+        }
+      })
     return p
   }
 

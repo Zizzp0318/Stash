@@ -117,10 +117,46 @@ export async function runSmokeSimilarCnn(win: BrowserWindow): Promise<void> {
       // 没装组件：切 AI 模式应出现安装引导而不是报错/空态
       await click('[data-dup-entry]')
       await waitUntil("!!document.querySelector('[data-sm-compare]') || !!document.querySelector('[data-sm-done]')", 20000)
+      const hashFirstReady = await waitUntil(
+        "!!document.querySelector('[data-sm-compare]') || !!document.querySelector('[data-sm-done]')",
+        20000
+      )
       await click('[data-sm-mode="cnn"]')
       const installShown = await waitUntil("!!document.querySelector('[data-sm-install]')", 8000)
+      /*
+       * 回归（用户实测）：AI 模式 + 组件未装时**关闭弹窗再重开**（切库后重开同理）——
+       * 重开会再次触发 scan() 并命中「组件未安装」提前 return；旧实现 inflight 没复位，
+       * 之后点「指纹检测 / 结构比对」全被 `if (inflight) return` 吞掉（按钮无反应）。
+       */
+      await click('[data-sm-close]')
+      const closedOk = await waitUntil("!document.querySelector('[data-similar-modal]')", 5000)
+      await click('[data-dup-entry]')
+      const reopenedInstall = await waitUntil("!!document.querySelector('[data-sm-install]')", 8000)
+      await sleep(350)
+      await click('[data-sm-mode="hash"]')
+      const hashSwitched = await waitUntil(
+        "document.querySelector('[data-sm-mode=\"hash\"]')?.classList.contains('on') === true",
+        8000
+      )
+      const hashReady = hashSwitched
+        ? await waitUntil(
+            "!!document.querySelector('[data-sm-compare]') || !!document.querySelector('[data-sm-done]')",
+            20000
+          )
+        : false
+      await click('[data-sm-mode="struct"]')
+      const structSwitched = await waitUntil(
+        "document.querySelector('[data-sm-mode=\"struct\"]')?.classList.contains('on') === true",
+        8000
+      )
       R.skipped = true
-      R.checks = { installGuideShown: installShown, noJsErrors: jsErrors.length === 0 }
+      R.ui = { hashFirstReady, closedOk, reopenedInstall, hashSwitched, hashReady, structSwitched }
+      R.checks = {
+        installGuideShown: installShown,
+        reopenThenSwitchBack: closedOk && reopenedInstall && hashSwitched && hashReady,
+        structSwitchable: structSwitched,
+        noJsErrors: jsErrors.length === 0
+      }
       R.ok = Object.values(R.checks as Record<string, boolean>).every(Boolean)
       return
     }
