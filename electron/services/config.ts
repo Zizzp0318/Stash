@@ -112,11 +112,11 @@ export const DEFAULT_SETTINGS: Settings = {
   sidebarWidth: 198,
   /** 空串 = 还没记录过，交给系统默认位置 */
   lastImportDir: '',
-  theme: 'dark',
-  thumbs: { concurrency: 4, quality: 82 },
-  preview: { idleHideMs: 2600, maxImagePx: 2560, textMaxBytes: 2 * 1024 * 1024, volume: 1, autoPlay: false },
+  theme: 'light',
+  thumbs: { concurrency: 8, quality: 92 },
+  preview: { idleHideMs: 1500, maxImagePx: 4096, textMaxBytes: 8 * 1024 * 1024, volume: 1, autoPlay: false },
   importing: { mode: 'copy', dedupe: true, palette: true, extractMeta: true, detectAi: true },
-  compress: { format: 'jpeg', quality: 90, maxEdge: 0, alsoJpeg: false }
+  compress: { format: 'jpeg', quality: 100, maxEdge: 0, alsoJpeg: false }
 }
 
 /**
@@ -138,10 +138,11 @@ export const THUMB_CONCURRENCY_MIN = 1
 export const THUMB_CONCURRENCY_MAX = 8
 
 /**
- * 压缩的可选档位。质量默认 90（画质优先）—— 实测 q75 省更多但细看有损，
- * q90 是「肉眼几乎无损」的那一档。
+ * 压缩的可选档位。质量默认 100（画质优先）—— q100 给「要转格式又不想再损画质」的场合
+ * （体积通常明显更大，压完没变小会被 compressOne 的「只有更小才替换」跳过，属正常）；
+ * q90 是「肉眼几乎无损」，q75 省更多但细看有损。
  */
-export const COMPRESS_QUALITY_CHOICES = [75, 82, 90] as const
+export const COMPRESS_QUALITY_CHOICES = [75, 82, 90, 100] as const
 export const COMPRESS_MAX_EDGE_CHOICES = [0, 2560, 1920] as const
 
 /** 预览各项的可选档位（面板直接用这套，别再各写一份） */
@@ -205,10 +206,9 @@ export function sanitizeSettings(raw: unknown): Settings {
     sidebarWidth,
     // 只做类型校验（存在性在 `main.ts` 的 importStartDir 里判，理由见接口上的注释）
     lastImportDir: typeof r.lastImportDir === 'string' ? r.lastImportDir : d.lastImportDir,
-    // 主题走**白名单**：只认这两个字面量，其余（'Light' / 'auto' / 123 / undefined）一律回落 'dark'。
-    // 回落成 dark 而不是 light 有两个理由：它是升级前的既有观感，也是 `:root` 的默认值 ——
-    // 配置文件被手改坏时，界面应该退回「本来长什么样」，而不是突然变白。
-    theme: r.theme === 'light' || r.theme === 'system' ? r.theme : d.theme,
+    // 主题走**白名单**：只认这三个字面量，其余（'Light' / 'auto' / 123 / undefined）一律回落默认。
+    // ⚠️ 'dark' 必须显式列出：默认值已改为 light，漏掉它会把老用户存着的深色配置洗成浅色。
+    theme: r.theme === 'dark' || r.theme === 'light' || r.theme === 'system' ? r.theme : d.theme,
     thumbs: {
       concurrency: Number.isFinite(conc)
         ? Math.min(THUMB_CONCURRENCY_MAX, Math.max(THUMB_CONCURRENCY_MIN, Math.round(conc)))
@@ -219,8 +219,15 @@ export function sanitizeSettings(raw: unknown): Settings {
     preview: {
       idleHideMs: pickOf(IDLE_HIDE_CHOICES, pv.idleHideMs, d.preview.idleHideMs),
       maxImagePx: pickOf(MAX_IMAGE_PX_CHOICES, pv.maxImagePx, d.preview.maxImagePx),
-      // 档位对外是 MB，存的是字节
-      textMaxBytes: pickOf(TEXT_MAX_MB_CHOICES, Math.round(Number(pv.textMaxBytes) / 1024 / 1024), 2) * 1024 * 1024,
+      // 档位对外是 MB，存的是字节（默认档跟着 d.preview.textMaxBytes 走，别再写死数字）
+      textMaxBytes:
+        pickOf(
+          TEXT_MAX_MB_CHOICES,
+          Math.round(Number(pv.textMaxBytes) / 1024 / 1024),
+          d.preview.textMaxBytes / 1024 / 1024
+        ) *
+        1024 *
+        1024,
       volume: vol,
       autoPlay: pv.autoPlay === true
     },

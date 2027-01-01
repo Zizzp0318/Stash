@@ -365,7 +365,7 @@ export async function runSmokeSettings(win: BrowserWindow): Promise<void> {
       await openPanel()
       await clickEl('[data-sp-group="preview"]')
       await waitFor("!!document.querySelector('[data-sp-maxpx]')", 6000)
-      await clickEl('[data-sp-maxpx] button:nth-child(2)') // 2560（默认档）
+      await clickEl('[data-sp-maxpx] button:nth-child(2)') // 2560（非默认档：默认已改为 4096，点它才会真的改值）
       await new Promise((r) => setTimeout(r, 250))
       const tiff = q<{ id: number; content_hash: string }>(
         "SELECT id, content_hash FROM assets WHERE name='big.tiff'"
@@ -2505,6 +2505,11 @@ export async function runSmokeSettings(win: BrowserWindow): Promise<void> {
       // 主题那一行在「外观与浏览」组里（前面的分组可能停在快捷键/关于）
       await clickEl('[data-sp-group="appearance"]')
       await waitFor("!!document.querySelector('[data-sp-theme]')")
+      // 默认主题已改为浅色：下面按「深色 → 浅色 → 深色」三段实测，先把当前主题归位到深色
+      if (diskSettings().theme !== 'dark') {
+        await clickEl('[data-sp-theme-opt="dark"]')
+        await new Promise((r) => setTimeout(r, 450))
+      }
       const themeDark0 = await themeProbe()
 
       /*

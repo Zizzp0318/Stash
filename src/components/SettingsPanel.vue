@@ -652,7 +652,7 @@ async function checkUpdate(): Promise<void> {
               </div>
               <div class="sp-seg" data-sp-idle>
                 <button
-                  v-for="ms in choices?.idleHideMs ?? [2600]"
+                  v-for="ms in choices?.idleHideMs ?? [1500]"
                   :key="ms"
                   type="button"
                   :class="{ on: s.preview.idleHideMs === ms }"
@@ -708,7 +708,7 @@ async function checkUpdate(): Promise<void> {
               </div>
               <div class="sp-seg" data-sp-maxpx>
                 <button
-                  v-for="px in choices?.maxImagePx ?? [2560]"
+                  v-for="px in choices?.maxImagePx ?? [4096]"
                   :key="px"
                   type="button"
                   :class="{ on: s.preview.maxImagePx === px }"
@@ -726,7 +726,7 @@ async function checkUpdate(): Promise<void> {
               </div>
               <div class="sp-seg" data-sp-textmb>
                 <button
-                  v-for="mb in choices?.textMaxMb ?? [2]"
+                  v-for="mb in choices?.textMaxMb ?? [8]"
                   :key="mb"
                   type="button"
                   :class="{ on: Math.round(s.preview.textMaxBytes / 1024 / 1024) === mb }"
@@ -761,11 +761,11 @@ async function checkUpdate(): Promise<void> {
             <div class="sp-row">
               <div class="sp-label">
                 <div class="sp-name">质量</div>
-                <div class="sp-tip">90 是肉眼几乎无损的那一档；75 更小但细看有损</div>
+                <div class="sp-tip">90 是肉眼几乎无损的那一档；100 近乎原画质但体积更大；75 更小但细看有损</div>
               </div>
               <div class="sp-seg" data-sp-cp-quality>
                 <button
-                  v-for="q in choices?.compressQuality ?? [90]"
+                  v-for="q in choices?.compressQuality ?? [100]"
                   :key="q"
                   type="button"
                   :class="{ on: s.compress.quality === q }"
@@ -903,7 +903,7 @@ async function checkUpdate(): Promise<void> {
               </div>
               <div class="sp-seg" data-sp-quality>
                 <button
-                  v-for="q in choices?.quality ?? [82]"
+                  v-for="q in choices?.quality ?? [92]"
                   :key="q"
                   type="button"
                   :class="{ on: s.thumbs.quality === q }"

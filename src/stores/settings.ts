@@ -59,13 +59,12 @@ const FALLBACK: StashSettings = {
   detailCollapsed: false,
   closeToTray: true,
   sidebarWidth: SIDEBAR_W_DEFAULT,
-  // 默认深色：与改造前一模一样。**不要**因为「浅色更好看」把它改成 light ——
-  // 那等于让所有老用户升级后被动换了一套观感。
-  theme: 'dark',
-  thumbs: { concurrency: 4, quality: 82 },
-  preview: { idleHideMs: 2600, maxImagePx: 2560, textMaxBytes: 2 * 1024 * 1024, volume: 1, autoPlay: false },
+  // 默认浅色（与主进程 DEFAULT_SETTINGS 保持一致；改这里必须同步 electron/services/config.ts）
+  theme: 'light',
+  thumbs: { concurrency: 8, quality: 92 },
+  preview: { idleHideMs: 1500, maxImagePx: 4096, textMaxBytes: 8 * 1024 * 1024, volume: 1, autoPlay: false },
   importing: { mode: 'copy', dedupe: true, palette: true, extractMeta: true, detectAi: true },
-  compress: { format: 'jpeg', quality: 90, maxEdge: 0, alsoJpeg: false }
+  compress: { format: 'jpeg', quality: 100, maxEdge: 0, alsoJpeg: false }
 }
 
 /** 老键（搬家前的位置） */
@@ -122,10 +121,10 @@ function normalize(raw: SettingsPatch | null | undefined): StashSettings {
     detailCollapsed: src.detailCollapsed === true,
     closeToTray: src.closeToTray !== false,
     sidebarWidth,
-    // 主题走白名单，非法值回落 'dark'（= 既有观感、也是 :root 的默认）。
+    // 主题走白名单，非法值回落默认值；'dark' 必须显式列出（默认已是 light）。
     // 这里与主进程 sanitizeSettings 的判据**必须一致**：广播过来的值可能来自另一个窗口，
     // 两边判据一旦不同，同一个 config.json 会被两个进程解读成两种主题。
-    theme: src.theme === 'light' || src.theme === 'system' ? src.theme : 'dark',
+    theme: src.theme === 'dark' || src.theme === 'light' || src.theme === 'system' ? src.theme : FALLBACK.theme,
     thumbs: {
       concurrency: Number.isFinite(conc) ? Math.round(conc) : FALLBACK.thumbs.concurrency,
       quality: Number.isFinite(qual) ? Math.round(qual) : FALLBACK.thumbs.quality

@@ -163,7 +163,7 @@ watch(running, (v) => {
             <span class="cp-label">质量</span>
             <div class="sp-seg" data-cp-quality>
               <button
-                v-for="q in choices?.compressQuality ?? [90]"
+                v-for="q in choices?.compressQuality ?? [100]"
                 :key="q"
                 type="button"
                 :class="{ on: s.compress.quality === q }"

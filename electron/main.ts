@@ -470,11 +470,12 @@ function bootstrap(): void {
    * 分两次各算一遍，迟早出现「窗口是浅色、骨架是深色」这种半黑半亮。
    */
   function resolvedTheme(): 'light' | 'dark' {
-    let theme: 'dark' | 'light' | 'system' = 'dark'
+    // 配置还没就绪时的兜底与默认设置保持一致（默认浅色）
+    let theme: 'dark' | 'light' | 'system' = 'light'
     try {
       theme = configSvc.getSettings().theme
     } catch {
-      /* 配置还没就绪：回落深色（注释见 windowBgColor） */
+      /* 配置还没就绪：回落默认浅色（与 DEFAULT_SETTINGS 一致） */
     }
     if (theme === 'light') return 'light'
     if (theme === 'system') return nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
